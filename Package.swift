@@ -10,6 +10,7 @@ let package = Package(
     products: [
         .library(name: "NotchIslandDomain", targets: ["NotchIslandDomain"]),
         .executable(name: "NotchIsland", targets: ["NotchIslandApp"]),
+        .executable(name: "notch-ctl", targets: ["NotchCtlCLI"]),
         .executable(name: "NotchIslandSpecs", targets: ["NotchIslandSpecs"])
     ],
     targets: [
@@ -24,6 +25,11 @@ let package = Package(
             swiftSettings: [
                 .defaultIsolation(MainActor.self)
             ]
+        ),
+        .executableTarget(
+            name: "NotchCtlCLI",
+            dependencies: ["NotchIslandDomain"],
+            path: "Sources/NotchCtlCLI"
         ),
         .executableTarget(
             name: "NotchIslandSpecs",

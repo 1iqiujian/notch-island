@@ -183,6 +183,202 @@ struct NotchIslandSpecsRunner {
         check("Order planner moves only out-of-order item in three-item permutation",
               threeItemSteps == [RightBarReorderStep(sourceID: charlie.id, anchorID: statsID, placeRight: true)])
 
+        // M2 task sources, task lifecycle, and native hook adapters.
+        let legacyState = try? JSONDecoder().decode(NotchIslandState.self, from: Data(#"{"isDrawerPinned":true}"#.utf8))
+        check("Legacy state defaults to terminal-only task events", legacyState?.enabledTaskSources == [.terminal]
+            && legacyState?.isDrawerPinned == true)
+
+        let taskTime = Date(timeIntervalSince1970: 100)
+        let enabledSources: Set<TaskSource> = [.terminal]
+        var taskStore = TaskStoreState()
+        check("Task events from disabled sources are ignored", !taskStore.apply(
+            TaskEventPayload(id: "agy:disabled", source: .antigravity, status: .completed, timestamp: taskTime),
+            enabledSources: enabledSources
+        ) && taskStore.tasks.isEmpty)
+
+        func applyTask(_ id: String, _ status: TaskStatus, at offset: TimeInterval = 0, pid: Int32? = nil) {
+            taskStore.apply(
+                TaskEventPayload(id: id, source: .terminal, status: status, sourcePID: pid,
+                                 timestamp: taskTime.addingTimeInterval(offset)),
+                enabledSources: enabledSources
+            )
+        }
+
+        applyTask("running", .running)
+        check("Running tasks stay listed without a bubble", taskStore.activeRunningCount == 1
+            && taskStore.activeBubbleSummary(at: taskTime) == nil)
+        applyTask("attention", .needsAttention)
+        applyTask("failed", .failed, at: 1)
+        applyTask("done", .completed, at: 2)
+        let bubbleTime = taskTime.addingTimeInterval(3)
+        let summary = taskStore.activeBubbleSummary(at: bubbleTime)
+        check("Attention outranks newer failed and completed tasks", summary?.leadTask.id == "attention"
+            && summary?.attentionCount == 1 && summary?.failedCount == 1 && summary?.completedCount == 1)
+        taskStore.dismissBubble(for: "attention")
+        check("Dismissing attention reveals the failed task and keeps the record", taskStore.activeBubbleSummary(at: bubbleTime)?
+            .leadTask.id == "failed" && taskStore.tasks.contains { $0.id == "attention" })
+        taskStore.dismissBubble(for: "failed")
+        check("Completing a task shows a bubble until its six-second deadline",
+              taskStore.activeBubbleSummary(at: taskTime.addingTimeInterval(7.99))?.leadTask.id == "done"
+              && taskStore.nextBubbleExpirationDate(after: bubbleTime) == taskTime.addingTimeInterval(8))
+        check("An expired completion bubble leaves the completed record in the list",
+              taskStore.activeBubbleSummary(at: taskTime.addingTimeInterval(8)) == nil
+              && taskStore.tasks.contains { $0.id == "done" && $0.status == .completed })
+
+        applyTask("done", .running, at: 9)
+        let restarted = taskStore.tasks.first { $0.id == "done" }
+        check("Restarting a completed task resets its start and finish times", restarted?.status == .running
+            && restarted?.startedAt == taskTime.addingTimeInterval(9) && restarted?.finishedAt == nil)
+        applyTask("finished", .completed, at: 9)
+        taskStore.clearFinished()
+        check("Clearing finished tasks keeps running and attention records",
+              Set(taskStore.tasks.map(\.id)) == ["running", "attention", "done"])
+
+        taskStore = TaskStoreState()
+        applyTask("exited", .running, at: 15, pid: 10)
+        applyTask("timed-out", .running, pid: 20)
+        applyTask("live", .running, at: 15, pid: 30)
+        check("Pruning archives exited and timed-out tasks without a completion bubble",
+              taskStore.pruneStaleRunning(now: taskTime.addingTimeInterval(25), maxIdle: 20) { $0 != 10 }
+              && Set(taskStore.tasks.filter { $0.status == .completed }.map(\.id)) == ["exited", "timed-out"]
+              && taskStore.activeRunningCount == 1
+              && taskStore.activeBubbleSummary(at: taskTime.addingTimeInterval(25)) == nil)
+
+        func antigravity(_ fields: String) -> TaskEventPayload? {
+            let json = "{\"conversationId\":\"agy-test\",\(fields)}"
+            return TaskHookAdapterParser.parseAntigravityHook(jsonData: Data(json.utf8), now: taskTime, sourcePID: 42)
+        }
+
+        let agyStart = antigravity(#""hookEventName":"SessionStart","workspacePaths":["/tmp/project"]"#)
+        check("Antigravity SessionStart initializes a running conversation", agyStart?.status == .running
+            && agyStart?.id == "agy:agy-test" && agyStart?.source == .antigravity
+            && agyStart?.sourcePID == 42 && agyStart?.cwd == "/tmp/project")
+        check("Antigravity PreInvocation is running", antigravity(#""hookEventName":"PreInvocation""#)?.status == .running)
+        check("Antigravity asks for attention before ask_question",
+              antigravity(#""hookEventName":"PreToolUse","toolCall":{"name":"ask_question"}"#)?.status == .needsAttention)
+        check("Antigravity resumes running after ask_question",
+              antigravity(#""hookEventName":"PostToolUse","toolCall":{"name":"ask_question"}"#)?.status == .running)
+        check("Antigravity fully idle Stop completes the conversation",
+              antigravity(#""hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true"#)?.status == .completed)
+        check("Antigravity Stop keeps a conversation running while background work continues",
+              antigravity(#""hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false"#)?.status == .running)
+        check("Antigravity Stop reports an error as failed",
+              antigravity(#""hookEventName":"Stop","terminationReason":"ERROR""#)?.status == .failed)
+        check("Antigravity Stop requests attention at the invocation limit",
+              antigravity(#""hookEventName":"Stop","terminationReason":"MAX_INVOCATIONS""#)?.status == .needsAttention)
+
+        func codex(_ fields: String) -> TaskEventPayload? {
+            let json = "{\"session_id\":\"thread-test\",\(fields)}"
+            return TaskHookAdapterParser.parseCodexHook(jsonData: Data(json.utf8), now: taskTime, sourcePID: 42)
+        }
+
+        check("Codex SessionStart initializes a running thread", codex(#""hook_event_name":"SessionStart""#)?.status == .running)
+        check("Codex UserPromptSubmit is running", codex(#""hook_event_name":"UserPromptSubmit""#)?.status == .running)
+        check("Codex Bash tool use stays running",
+              codex(#""hook_event_name":"PreToolUse","tool_name":"Bash""#)?.status == .running)
+        check("Codex request_user_input tool use needs attention",
+              codex(#""hook_event_name":"PreToolUse","tool_name":"request_user_input""#)?.status == .needsAttention)
+        let codexStop = codex(#""hook_event_name":"Stop""#)
+        check("Codex Stop completes the task and preserves its thread deep link", codexStop?.status == .completed
+            && codexStop?.id == "codex:thread-test" && codexStop?.source == .codex
+            && codexStop?.deepLinkURL == "codex://threads/thread-test")
+        check("Codex Stop reports errors as failed",
+              codex(#""hook_event_name":"Stop","stop_reason":"error","error":"Build failed""#)?.status == .failed)
+
+        // All configuration fixtures are in memory.
+        func jsonObject(_ data: Data?) -> [String: Any]? {
+            guard let data else { return nil }
+            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
+
+        let cliPath = "/tmp/Notch Island's $test/notch-ctl"
+        let expectedCLI = #"'/tmp/Notch Island'\''s $test/notch-ctl'"#
+        let agyOriginal = Data(#"{"codex-guard":{"enabled":false,"Stop":[{"command":"other-guard","timeout":19}]},"metadata":{"version":2}}"#.utf8)
+        let agyInstalled = try? HookConfigEditor.setAntigravityHookInstalled(true, in: agyOriginal, cliPath: cliPath)
+        let agyRoot = jsonObject(agyInstalled)
+        let agyConfig = agyRoot?["notch-island"] as? [String: Any]
+        let agyHandler: [String: Any] = ["type": "command", "command": "\(expectedCLI) hook antigravity", "timeout": 3]
+        let agyGroup: [String: Any] = ["matcher": "*", "hooks": [agyHandler]]
+        let expectedAGY: [String: Any] = [
+            "SessionStart": [agyHandler], "PreInvocation": [agyHandler], "Stop": [agyHandler],
+            "PreToolUse": [agyGroup], "PostToolUse": [agyGroup]
+        ]
+        check("Antigravity uses flat lifecycle handlers and grouped tool handlers",
+              agyConfig.map { NSDictionary(dictionary: $0).isEqual(to: expectedAGY) } == true)
+        var agyUnrelated = agyRoot
+        agyUnrelated?.removeValue(forKey: "notch-island")
+        check("Antigravity installation keeps codex-guard and other keys intact",
+              agyUnrelated.map { NSDictionary(dictionary: $0).isEqual(to: jsonObject(agyOriginal) ?? [:]) } == true
+              && HookConfigEditor.isAntigravityHookInstalled(in: agyInstalled))
+        check("Repeated Antigravity installation produces identical JSON", agyInstalled != nil
+            && (try? HookConfigEditor.setAntigravityHookInstalled(true, in: agyInstalled, cliPath: cliPath)) == agyInstalled)
+        let agyRemoved = try? HookConfigEditor.setAntigravityHookInstalled(false, in: agyInstalled, cliPath: cliPath)
+        check("Antigravity uninstall removes only the Notch Island entry",
+              jsonObject(agyRemoved).map { NSDictionary(dictionary: $0).isEqual(to: jsonObject(agyOriginal) ?? [:]) } == true
+              && !HookConfigEditor.isAntigravityHookInstalled(in: agyRemoved))
+        let agyDisabled = Data(#"{"notch-island":{"enabled":false,"Stop":[{"command":"notch-ctl hook antigravity"}]}}"#.utf8)
+        let agyUnrelatedCommand = Data(#"{"notch-island":{"Stop":[{"command":"other-tool"}]}}"#.utf8)
+        check("Antigravity detection requires an enabled group with a Notch Island command",
+              !HookConfigEditor.isAntigravityHookInstalled(in: agyDisabled)
+              && !HookConfigEditor.isAntigravityHookInstalled(in: agyUnrelatedCommand))
+        let malformedConfig = Data(#"{"hooks":"#.utf8)
+        check("Antigravity refuses to overwrite damaged JSON",
+              (try? HookConfigEditor.setAntigravityHookInstalled(true, in: malformedConfig, cliPath: cliPath)) == nil)
+
+        let emptyCodex = try? HookConfigEditor.setCodexHookInstalled(true, in: Data(), cliPath: cliPath)
+        let codexHooks = jsonObject(emptyCodex)?["hooks"] as? [String: Any]
+        let codexHandler: [String: Any] = ["type": "command", "command": "\(expectedCLI) hook codex", "timeout": 3]
+        let codexGroup: [String: Any] = ["matcher": "*", "hooks": [codexHandler]]
+        let codexEvents = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"]
+        let expectedCodexHooks = Dictionary(uniqueKeysWithValues: codexEvents.map { ($0, [codexGroup]) })
+        check("Codex installation on an empty file adds exactly one group for each required event",
+              codexHooks.map { NSDictionary(dictionary: $0).isEqual(to: expectedCodexHooks) } == true
+              && HookConfigEditor.isCodexHookInstalled(in: emptyCodex))
+        check("Repeated Codex installation produces identical JSON", emptyCodex != nil
+            && (try? HookConfigEditor.setCodexHookInstalled(true, in: emptyCodex, cliPath: cliPath)) == emptyCodex)
+        do {
+            let removed = try HookConfigEditor.setCodexHookInstalled(false, in: emptyCodex, cliPath: cliPath)
+            check("Codex uninstall returns nil when only its own handlers remain", emptyCodex != nil && removed == nil)
+        } catch {
+            check("Codex uninstall returns nil when only its own handlers remain", false)
+        }
+
+        let codexOriginal = Data("""
+            {"version":2,"hooks":{
+              "SessionStart":[{"matcher":"resume","label":"keep","hooks":[
+                {"type":"command","command":"my-hook codex","timeout":19},
+                {"type":"command","command":"notch-ctl hook antigravity"}]}],
+              "Notification":[{"matcher":"*","hooks":[{"type":"command","command":"other-hook"}]}],
+              "UserPromptSubmit":[{"matcher":"custom","hooks":[{"type":"command","command":"initialize"}]}]
+            }}
+            """.utf8)
+        let codexOldJSON = String(decoding: codexOriginal, as: UTF8.self)
+            .replacingOccurrences(
+                of: #"{"type":"command","command":"notch-ctl hook antigravity"}"#,
+                with: #"{"type":"command","command":"notch-ctl hook antigravity"},{"type":"command","command":"/old/notch-ctl hook codex"}"#
+            )
+            .replacingOccurrences(
+                of: #""hooks":{"#,
+                with: #""hooks":{"OldEvent":[{"matcher":"*","hooks":[{"type":"command","command":"/old/notch-ctl hook codex"}]}],"#
+            )
+        let codexOldData = Data(codexOldJSON.utf8)
+        let mixedCodex = try? HookConfigEditor.setCodexHookInstalled(true, in: codexOldData, cliPath: cliPath)
+        let mixedHooks = jsonObject(mixedCodex)?["hooks"] as? [String: Any]
+        check("Codex install replaces its old handlers and appends after user matcher groups",
+              (mixedHooks?["SessionStart"] as? [[String: Any]])?.map { $0["matcher"] as? String } == ["resume", "*"]
+              && (mixedHooks?["UserPromptSubmit"] as? [[String: Any]])?.map { $0["matcher"] as? String } == ["custom", "*"]
+              && mixedHooks?["OldEvent"] == nil)
+        let codexRemoved = try? HookConfigEditor.setCodexHookInstalled(false, in: mixedCodex, cliPath: cliPath)
+        let codexOldRemoved = try? HookConfigEditor.setCodexHookInstalled(false, in: codexOldData, cliPath: cliPath)
+        check("Codex uninstall preserves unrelated events, handlers, matcher metadata, and top-level data",
+              [codexRemoved, codexOldRemoved].allSatisfy { data in
+                  jsonObject(data).map { NSDictionary(dictionary: $0).isEqual(to: jsonObject(codexOriginal) ?? [:]) } == true
+                      && !HookConfigEditor.isCodexHookInstalled(in: data)
+              })
+        check("Codex refuses damaged JSON or a malformed hooks container",
+              (try? HookConfigEditor.setCodexHookInstalled(true, in: malformedConfig, cliPath: cliPath)) == nil
+              && (try? HookConfigEditor.setCodexHookInstalled(true, in: Data(#"{"hooks":[]}"#.utf8), cliPath: cliPath)) == nil)
+
         print("NotchIslandSpecs: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

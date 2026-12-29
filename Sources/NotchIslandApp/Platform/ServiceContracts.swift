@@ -86,3 +86,23 @@ protocol GlobalShortcutMonitoring: AnyObject {
     func start()
     func stop()
 }
+
+/// Non-blocking local Unix Domain Socket server receiving NDJSON `TaskEventPayload` lines from `notch-ctl`.
+protocol TaskEventServing: AnyObject {
+    var onTaskEvent: (@MainActor (TaskEventPayload) -> Void)? { get set }
+    var socketPath: String { get }
+    var isRunning: Bool { get }
+    func start()
+    func stop()
+}
+
+/// Manages opt-in installation and clean removal of Antigravity & Codex `hooks.json` entries
+/// without disturbing unrelated user hooks or configuration files.
+protocol TaskHookManaging {
+    /// Absolute path to the bundled `notch-ctl` executable used inside generated hook commands.
+    var cliExecutablePath: String { get }
+    func isHookInstalled(for source: TaskSource) -> Bool
+    @discardableResult
+    func setHookInstalled(_ installed: Bool, for source: TaskSource) -> Bool
+    func terminalUsageSnippet() -> String
+}

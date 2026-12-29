@@ -202,6 +202,9 @@ final class LiquidNotchCanvasView: NSView {
             switch bubble {
             case .hud:
                 targetBubbleWidth = 122
+            case .task(let summary):
+                let chars = summary.compactText.count
+                targetBubbleWidth = min(132, max(88, CGFloat(chars) * 11 + 36))
             case .unread(let summary):
                 let countText = summary.totalBadge.displayText ?? ""
                 targetBubbleWidth = countText.count >= 3 ? 62 : 54

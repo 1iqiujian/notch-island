@@ -170,6 +170,7 @@ final class NotchIslandPanel: NSPanel {
             let leftHalf: CGFloat = CGFloat(geometry.notchWidth) * 0.5 + 26
             let rightBubbleExtra: CGFloat = switch bubble {
             case .hud: 142
+            case .task: 134
             case .unread(let summary):
                 (summary.totalBadge.displayText?.count ?? 0) >= 3 ? 84 : 76
             case nil: 0

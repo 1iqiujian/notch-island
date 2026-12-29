@@ -27,6 +27,11 @@ final class NotchIslandController {
     private(set) var draftRightBarIDs: [StatusEntryID]?
     private(set) var draftIslandIDs: [StatusEntryID]?
     private(set) var activeDraggedEntryID: StatusEntryID?
+    private(set) var taskStore = TaskStoreState()
+    private(set) var hookInstallStatus: [TaskSource: Bool] = [:]
+    private(set) var hookActionFeedback: String?
+    private(set) var didCopyTerminalSnippet = false
+    private(set) var taskNow = Date()
 
     // MARK: - Derived Properties
 
@@ -117,11 +122,20 @@ final class NotchIslandController {
         )
     }
 
-    /// Active liquid bubble budding off the right edge of the physical notch (HUD takes priority over unread count).
+    /// Active key-node AI/terminal task bubble (`needs_attention > failed > recently completed`; `.running` stays silent).
+    var activeTaskBubble: TaskBubbleSummary? {
+        taskStore.activeBubbleSummary(at: Date())
+    }
+
+    /// Active liquid bubble budding off the right edge of the physical notch
+    /// (System HUD > Key-node AI Task > Hidden-app Unread Badge).
     var activeBuddingBubble: BuddingBubble? {
         guard !islandState.isExpanded else { return nil }
         if let hud = activeHUDEvent {
             return .hud(hud)
+        }
+        if let taskBubble = activeTaskBubble {
+            return .task(taskBubble)
         }
         if let unread = unreadSummary {
             return .unread(unread)
@@ -176,7 +190,14 @@ final class NotchIslandController {
                 bodyHeight = 36 + CGFloat(rows) * 88 + CGFloat(max(0, rows - 1)) * 8 + 10
             }
         case .tasks:
-            bodyHeight = 126
+            let headerStrip: CGFloat = 33
+            let feedbackHeight: CGFloat = hookActionFeedback == nil ? 0 : 30
+            if taskStore.tasks.isEmpty {
+                bodyHeight = headerStrip + feedbackHeight + 92
+            } else {
+                let visibleRows = min(4, taskStore.tasks.count)
+                bodyHeight = headerStrip + feedbackHeight + CGFloat(visibleRows) * 48 + CGFloat(max(0, visibleRows - 1)) * 5 + 8
+            }
         }
 
         return topClearance + headerHeight + bodyHeight + 12
@@ -213,6 +234,8 @@ final class NotchIslandController {
     @ObservationIgnored private let hudService: any SystemHUDIntercepting
     @ObservationIgnored private let fileShelfService: any FileShelfManaging
     @ObservationIgnored private let shortcutService: any GlobalShortcutMonitoring
+    @ObservationIgnored private let taskServer: any TaskEventServing
+    @ObservationIgnored private let taskHookService: any TaskHookManaging
     @ObservationIgnored private let loginItemService = LoginItemService()
 
     @ObservationIgnored private weak var islandPanel: NotchIslandPanel?
@@ -224,6 +247,10 @@ final class NotchIslandController {
     @ObservationIgnored private var badgeRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var fullscreenPeekTask: Task<Void, Never>?
     @ObservationIgnored private var hudDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var taskBubbleExpireTask: Task<Void, Never>?
+    @ObservationIgnored private var taskReaperTask: Task<Void, Never>?
+    @ObservationIgnored private var taskClockTask: Task<Void, Never>?
+    @ObservationIgnored private var copyResetTask: Task<Void, Never>?
     @ObservationIgnored private var permissionPollTask: Task<Void, Never>?
     @ObservationIgnored private var entryActionTask: Task<Void, Never>?
     @ObservationIgnored private var temporarySeparatorRestoreTask: Task<Void, Never>?
@@ -255,7 +282,9 @@ final class NotchIslandController {
         separatorService: any MenuBarSeparating,
         hudService: any SystemHUDIntercepting,
         fileShelfService: any FileShelfManaging,
-        shortcutService: any GlobalShortcutMonitoring
+        shortcutService: any GlobalShortcutMonitoring,
+        taskServer: any TaskEventServing,
+        taskHookService: any TaskHookManaging
     ) {
         self.statusService = statusService
         self.persistence = persistence
@@ -264,6 +293,8 @@ final class NotchIslandController {
         self.hudService = hudService
         self.fileShelfService = fileShelfService
         self.shortcutService = shortcutService
+        self.taskServer = taskServer
+        self.taskHookService = taskHookService
 
         let loadedState = persistence.load()
         self.state = loadedState
@@ -291,6 +322,7 @@ final class NotchIslandController {
         hudService.onHUDEvent = { [weak self] event in self?.presentHUDEvent(event) }
         fileShelfService.onAutoCapturedFile = { [weak self] url in self?.handleAutoCapturedScreenshot(url) }
         shortcutService.onToggleOverlayBypass = { [weak self] in self?.toggleArrangeMode() }
+        taskServer.onTaskEvent = { [weak self] payload in self?.handleIncomingTaskEvent(payload) }
     }
 
     func connect(
@@ -306,6 +338,8 @@ final class NotchIslandController {
         workspaceMonitor.start()
         separatorService.start()
         shortcutService.start()
+        refreshHookInstallStatus()
+        taskServer.start()
         refreshEntriesAsync(report: false)
         startBadgeMonitor()
         refreshActiveDisplayAndFullscreen(forceSync: true)
@@ -328,9 +362,14 @@ final class NotchIslandController {
         hudService.stop()
         fileShelfService.stop()
         shortcutService.stop()
+        taskServer.stop()
         stopOutsideClickMonitor()
         stopOnboardingPermissionPolling()
         hudDismissTask?.cancel()
+        taskBubbleExpireTask?.cancel()
+        taskReaperTask?.cancel()
+        taskClockTask?.cancel()
+        copyResetTask?.cancel()
         fullscreenPeekTask?.cancel()
         temporarySeparatorRestoreTask?.cancel()
         relaunchHintDismissTask?.cancel()
@@ -607,8 +646,10 @@ final class NotchIslandController {
         if !wasExpanded {
             ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(220)
             refreshEntriesAsync(report: false)
+            refreshHookInstallStatus()
             updateOutsideClickMonitor()
         }
+        updateTaskClockIfNeeded()
         syncWindows()
     }
 
@@ -628,6 +669,7 @@ final class NotchIslandController {
         draftRightBarIDs = nil
         draftIslandIDs = nil
         islandState = .collapsed
+        updateTaskClockIfNeeded()
         syncWindows()
     }
 
@@ -664,6 +706,13 @@ final class NotchIslandController {
                 presentHUDEvent(mutedEvent)
             } else {
                 expand(to: .tray)
+            }
+        case .task(let summary):
+            if rightClick || summary.totalActionableCount > 1 {
+                taskStore.dismissAllBubbles()
+                expand(to: .tasks)
+            } else {
+                openTaskOrigin(summary.leadTask)
             }
         case .unread:
             let items = unreadApps
@@ -1315,6 +1364,189 @@ final class NotchIslandController {
 
     func setShelfDragOutActive(_ active: Bool) {
         isShelfDragOutActive = active
+    }
+
+    // MARK: - AI & Terminal Task Capsule (M2)
+
+    func isTaskSourceActive(_ source: TaskSource) -> Bool {
+        switch source {
+        case .antigravity, .codex:
+            return state.isTaskSourceEnabled(source) && (hookInstallStatus[source] ?? false)
+        case .terminal:
+            return state.isTaskSourceEnabled(.terminal)
+        }
+    }
+
+    func refreshHookInstallStatus() {
+        var next: [TaskSource: Bool] = [:]
+        for source in TaskSource.allCases {
+            next[source] = taskHookService.isHookInstalled(for: source)
+        }
+        hookInstallStatus = next
+    }
+
+    func toggleTaskSource(_ source: TaskSource) {
+        let targetEnabled = !isTaskSourceActive(source)
+        hookActionFeedback = nil
+
+        switch source {
+        case .antigravity, .codex:
+            let ok = taskHookService.setHookInstalled(targetEnabled, for: source)
+            refreshHookInstallStatus()
+            guard ok else {
+                hookActionFeedback = "\(source.displayName) 配置文件 JSON 格式异常，已保护原文件未修改"
+                syncWindows()
+                return
+            }
+            reconcile { $0.setTaskSourceEnabled(targetEnabled, for: source) }
+            if !targetEnabled {
+                taskStore.removeTasks(for: source)
+                updateTaskReaperIfNeeded()
+                updateTaskClockIfNeeded()
+                syncWindows()
+            }
+        case .terminal:
+            reconcile { $0.setTaskSourceEnabled(targetEnabled, for: .terminal) }
+            if !targetEnabled {
+                taskStore.removeTasks(for: .terminal)
+                updateTaskReaperIfNeeded()
+                updateTaskClockIfNeeded()
+                syncWindows()
+            }
+        }
+    }
+
+    func dismissHookActionFeedback() {
+        hookActionFeedback = nil
+        syncWindows()
+    }
+
+    func copyTerminalTaskSnippet() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(taskHookService.terminalUsageSnippet(), forType: .string)
+        didCopyTerminalSnippet = true
+        copyResetTask?.cancel()
+        copyResetTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            self?.didCopyTerminalSnippet = false
+        }
+    }
+
+    func handleIncomingTaskEvent(_ payload: TaskEventPayload) {
+        guard taskStore.apply(payload, enabledSources: state.enabledTaskSources) else { return }
+        taskNow = Date()
+        scheduleTaskBubbleExpirationIfNeeded()
+        updateTaskReaperIfNeeded()
+        updateTaskClockIfNeeded()
+        syncWindows()
+    }
+
+    func openTaskOrigin(_ task: TaskRecord) {
+        taskStore.dismissBubble(for: task.id)
+        scheduleTaskBubbleExpirationIfNeeded()
+        syncWindows()
+
+        if let link = task.deepLinkURL, let url = URL(string: link), NSWorkspace.shared.open(url) {
+            return
+        }
+        let bundleID = task.effectiveAppBundleID
+        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+            return
+        }
+        if let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }) {
+            app.activate()
+        }
+    }
+
+    func removeTask(id: String) {
+        taskStore.removeTask(id: id)
+        scheduleTaskBubbleExpirationIfNeeded()
+        updateTaskReaperIfNeeded()
+        updateTaskClockIfNeeded()
+        syncWindows()
+    }
+
+    func clearFinishedTasks() {
+        taskStore.clearFinished()
+        scheduleTaskBubbleExpirationIfNeeded()
+        syncWindows()
+    }
+
+    private func scheduleTaskBubbleExpirationIfNeeded() {
+        taskBubbleExpireTask?.cancel()
+        taskBubbleExpireTask = nil
+        let now = Date()
+        guard let nextExpire = taskStore.nextBubbleExpirationDate(after: now) else { return }
+        let wait = max(0.05, nextExpire.timeIntervalSince(now) + 0.05)
+        taskBubbleExpireTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(wait))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.scheduleTaskBubbleExpirationIfNeeded()
+            self.syncWindows()
+        }
+    }
+
+    private func updateTaskReaperIfNeeded() {
+        guard taskStore.activeRunningCount > 0, !isTerminating else {
+            taskReaperTask?.cancel()
+            taskReaperTask = nil
+            return
+        }
+        guard taskReaperTask == nil else { return }
+        taskReaperTask = Task { [weak self] in
+            let clock = ContinuousClock()
+            while !Task.isCancelled, let self, !self.isTerminating, self.taskStore.activeRunningCount > 0 {
+                do {
+                    try await clock.sleep(for: .seconds(30))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, !self.isTerminating else { return }
+                let changed = self.taskStore.pruneStaleRunning(now: Date()) { pid in
+                    kill(pid, 0) == 0 || errno == EPERM
+                }
+                if changed {
+                    self.updateTaskClockIfNeeded()
+                    self.syncWindows()
+                }
+            }
+            self?.taskReaperTask = nil
+        }
+    }
+
+    private func updateTaskClockIfNeeded() {
+        let shouldTick = islandState.activeTab == .tasks && taskStore.activeRunningCount > 0 && !isTerminating
+        guard shouldTick else {
+            taskClockTask?.cancel()
+            taskClockTask = nil
+            return
+        }
+        guard taskClockTask == nil else { return }
+        taskNow = Date()
+        taskClockTask = Task { [weak self] in
+            let clock = ContinuousClock()
+            while !Task.isCancelled, let self, !self.isTerminating,
+                  self.islandState.activeTab == .tasks, self.taskStore.activeRunningCount > 0
+            {
+                do {
+                    try await clock.sleep(for: .seconds(1))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                self.taskNow = Date()
+            }
+            self?.taskClockTask = nil
+        }
     }
 }
 

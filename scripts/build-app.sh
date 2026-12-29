@@ -45,6 +45,7 @@ publish_app() {
 
 cd "$PROJECT_ROOT"
 swift build "${SWIFTPM_OPTIONS[@]}" --configuration release --arch arm64 --product NotchIsland
+swift build "${SWIFTPM_OPTIONS[@]}" --configuration release --arch arm64 --product notch-ctl
 BIN_DIRECTORY=$(swift build "${SWIFTPM_OPTIONS[@]}" --configuration release --arch arm64 --show-bin-path)
 
 mkdir -p "$DIST_DIR"
@@ -52,10 +53,13 @@ BUILD_STAGING=$(mktemp -d "$DIST_DIR/.notchisland-build.XXXXXX")
 STAGED_APP="$BUILD_STAGING/NotchIsland.app"
 mkdir -p "$STAGED_APP/Contents/MacOS"
 cp "$BIN_DIRECTORY/NotchIsland" "$STAGED_APP/Contents/MacOS/NotchIsland"
+cp "$BIN_DIRECTORY/notch-ctl" "$STAGED_APP/Contents/MacOS/notch-ctl"
+chmod 755 "$STAGED_APP/Contents/MacOS/notch-ctl"
 cp "$PROJECT_ROOT/Resources/Info.plist" "$STAGED_APP/Contents/Info.plist"
 plutil -lint "$STAGED_APP/Contents/Info.plist"
 
 SIGN_IDENTITY="${NOTCHISLAND_SIGN_IDENTITY:--}"
+codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$STAGED_APP/Contents/MacOS/notch-ctl"
 codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$STAGED_APP"
 codesign --verify --deep --strict "$STAGED_APP"
 publish_app "$STAGED_APP" "$APP"

@@ -22,6 +22,8 @@ public struct NotchIslandState: Codable, Equatable, Sendable {
     public var isDrawerPinned: Bool
     /// Enable CGEventTap HUD interception for volume, built-in brightness, and keyboard backlight.
     public var isHUDInterceptionEnabled: Bool
+    /// Opt-in AI/terminal task sources allowed to surface in Notch Island (`antigravity` & `codex` default off until enabled in settings).
+    public var enabledTaskSources: Set<TaskSource>
 
     public init(
         orderedIDs: [StatusEntryID] = [],
@@ -34,7 +36,8 @@ public struct NotchIslandState: Codable, Equatable, Sendable {
         autoCaptureScreenshots: Bool = true,
         pinnedShelfPaths: [String] = [],
         isDrawerPinned: Bool = false,
-        isHUDInterceptionEnabled: Bool = true
+        isHUDInterceptionEnabled: Bool = true,
+        enabledTaskSources: Set<TaskSource> = [.terminal]
     ) {
         self.orderedIDs = orderedIDs
         self.hiddenIDs = hiddenIDs
@@ -47,6 +50,36 @@ public struct NotchIslandState: Codable, Equatable, Sendable {
         self.pinnedShelfPaths = pinnedShelfPaths
         self.isDrawerPinned = isDrawerPinned
         self.isHUDInterceptionEnabled = isHUDInterceptionEnabled
+        self.enabledTaskSources = enabledTaskSources
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.orderedIDs = try c.decodeIfPresent([StatusEntryID].self, forKey: .orderedIDs) ?? []
+        self.hiddenIDs = try c.decodeIfPresent(Set<StatusEntryID>.self, forKey: .hiddenIDs) ?? []
+        self.mutedBadgeIDs = try c.decodeIfPresent(Set<StatusEntryID>.self, forKey: .mutedBadgeIDs) ?? []
+        self.liveStripIDs = try c.decodeIfPresent(Set<StatusEntryID>.self, forKey: .liveStripIDs) ?? []
+        self.suppressedLiveStripIDs = try c.decodeIfPresent(Set<StatusEntryID>.self, forKey: .suppressedLiveStripIDs) ?? []
+        let rawPinned = try c.decodeIfPresent([StatusEntryID].self, forKey: .pinnedRightBarIDs) ?? []
+        self.pinnedRightBarIDs = Array(rawPinned.prefix(Self.maxPinnedRightBarItems))
+        self.showsLeftBezelBackdrop = try c.decodeIfPresent(Bool.self, forKey: .showsLeftBezelBackdrop) ?? false
+        self.autoCaptureScreenshots = try c.decodeIfPresent(Bool.self, forKey: .autoCaptureScreenshots) ?? true
+        self.pinnedShelfPaths = try c.decodeIfPresent([String].self, forKey: .pinnedShelfPaths) ?? []
+        self.isDrawerPinned = try c.decodeIfPresent(Bool.self, forKey: .isDrawerPinned) ?? false
+        self.isHUDInterceptionEnabled = try c.decodeIfPresent(Bool.self, forKey: .isHUDInterceptionEnabled) ?? true
+        self.enabledTaskSources = try c.decodeIfPresent(Set<TaskSource>.self, forKey: .enabledTaskSources) ?? [.terminal]
+    }
+
+    public func isTaskSourceEnabled(_ source: TaskSource) -> Bool {
+        enabledTaskSources.contains(source)
+    }
+
+    public mutating func setTaskSourceEnabled(_ enabled: Bool, for source: TaskSource) {
+        if enabled {
+            enabledTaskSources.insert(source)
+        } else {
+            enabledTaskSources.remove(source)
+        }
     }
 
     public func isBadgeMuted(_ id: StatusEntryID) -> Bool {

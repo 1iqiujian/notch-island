@@ -31,7 +31,7 @@ struct NotchDrawerContentView: View {
                 case .shelf:
                     ShelfTabView(controller: controller)
                 case .tasks:
-                    tasksPlaceholderView
+                    TasksTabView(controller: controller)
                 }
             }
             .padding(.top, 4)
@@ -78,12 +78,19 @@ struct NotchDrawerContentView: View {
                                     .padding(.vertical, 0.5)
                                     .background(Color.white.opacity(isSelected ? 0.24 : 0.12), in: .capsule)
                             } else if tab == .tasks {
-                                Text("M2")
-                                    .font(.system(size: 8, weight: .bold))
-                                    .foregroundStyle(Color.white.opacity(0.5))
-                                    .padding(.horizontal, 3.5)
-                                    .padding(.vertical, 0.5)
-                                    .background(Color.white.opacity(0.08), in: .capsule)
+                                if controller.taskStore.needsAttentionCount > 0 {
+                                    Text("\(controller.taskStore.needsAttentionCount)")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .monospacedDigit()
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 4.5)
+                                        .padding(.vertical, 0.5)
+                                        .background(Color(red: 1.0, green: 0.62, blue: 0.04), in: .capsule)
+                                } else if controller.taskStore.activeRunningCount > 0 {
+                                    Circle()
+                                        .fill(Color(red: 0.32, green: 0.65, blue: 1.0))
+                                        .frame(width: 5.5, height: 5.5)
+                                }
                             }
                         }
                         .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.55))
@@ -150,24 +157,6 @@ struct NotchDrawerContentView: View {
         .buttonStyle(.plain)
         .help(help)
     }
-
-    private var tasksPlaceholderView: some View {
-        VStack(spacing: 6) {
-            Image(systemName: "terminal")
-                .font(.system(size: 19, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.45))
-            Text("AI 与终端任务胶囊（M2 阶段接入）")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.86))
-            Text("将通过本地 Unix Socket + notch-ctl 接入 Codex / Claude Code，并在刘海右侧生出状态胶囊泡泡。")
-                .font(.system(size: 10.5))
-                .foregroundStyle(Color.white.opacity(0.48))
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 340)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.horizontal, 24)
-    }
 }
 
 /// Content rendered inside the pure-black liquid bubble that buds to the right of the physical notch.
@@ -204,6 +193,33 @@ struct BuddingBubbleContentView: View {
                         .frame(width: 28, alignment: .trailing)
                 }
                 .padding(.horizontal, 10)
+
+            case .task(let summary):
+                HStack(spacing: 5.5) {
+                    switch summary.leadTask.status {
+                    case .needsAttention:
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Color(red: 1.0, green: 0.62, blue: 0.04))
+                    case .failed:
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Color(red: 1.0, green: 0.27, blue: 0.23))
+                    case .completed:
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.19, green: 0.82, blue: 0.35))
+                    case .running:
+                        Circle()
+                            .fill(Color(red: 0.32, green: 0.65, blue: 1.0))
+                            .frame(width: 7, height: 7)
+                    }
+                    Text(summary.compactText)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.94))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 9)
 
             case .unread(let summary):
                 HStack(spacing: 5) {

@@ -16,7 +16,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         separatorService: MenuBarSeparatorService(),
         hudService: SystemHUDService(),
         fileShelfService: FileShelfService(),
-        shortcutService: GlobalShortcutService()
+        shortcutService: GlobalShortcutService(),
+        taskServer: TaskSocketServer(),
+        taskHookService: TaskHookConfigService()
     )
 
     private var islandPanel: NotchIslandPanel?

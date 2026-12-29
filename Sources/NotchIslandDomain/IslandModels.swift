@@ -17,9 +17,10 @@ public enum IslandState: Equatable, Sendable {
 }
 
 /// Pure-black liquid bubble that buds off the right edge of the physical notch
-/// when a notification count or status capsule (HUD / task) is active.
+/// when a notification count or status capsule (HUD / AI task) is active.
 public enum BuddingBubble: Equatable, Sendable {
     case hud(HUDEvent)
+    case task(TaskBubbleSummary)
     case unread(UnreadSummary)
 }
 

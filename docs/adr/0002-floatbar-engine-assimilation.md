@@ -4,7 +4,7 @@ status: accepted
 
 # Assimilate FloatBar Engine Into Notch Island and Retire Standalone Floating Trigger
 
-Notch Island directly assimilates the domain model and platform services pioneered in `/Users/jensen/dev/projects/tools/floatbar` (`AXExtrasMenuBar` discovery, off-main-actor Mirrored Menus, temporary `Cmd+Drag` reveal for notch-occluded popovers, on-demand `SCScreenshotManager` Live Strips, and CoreServices `StatusLabel` badge aggregation), replacing FloatBar as the single daily utility rather than running a standalone floating ball alongside it.
+Notch Island directly assimilates the domain model and platform services pioneered in the predecessor FloatBar app (`AXExtrasMenuBar` discovery, off-main-actor Mirrored Menus, temporary `Cmd+Drag` reveal for notch-occluded popovers, on-demand `SCScreenshotManager` Live Strips, and CoreServices `StatusLabel` badge aggregation), replacing FloatBar as the single daily utility rather than running a standalone floating ball alongside it.
 
 ## Considered Options
 

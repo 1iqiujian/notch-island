@@ -61,7 +61,7 @@
 ### 1. 克隆仓库并运行单元测试
 
 ```bash
-git clone git@github.com:1iqiujian/notch-island.git
+git clone https://github.com/1iqiujian/notch-island.git
 cd notch-island
 swift run NotchIslandSpecs
 ```

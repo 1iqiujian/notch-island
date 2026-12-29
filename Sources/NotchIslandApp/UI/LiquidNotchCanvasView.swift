@@ -18,6 +18,8 @@ final class LiquidNotchCanvasView: NSView {
     private let islandLayer = CAShapeLayer()
     private let rimLayer = CAShapeLayer()
     private let bubbleShadowLayer = CAShapeLayer()
+    private let bubbleNeckLayer = CAShapeLayer()
+    private let bubbleBodyLayer = CAShapeLayer()
     private let bubbleRimLayer = CAShapeLayer()
     private let drawerMaskLayer = CAShapeLayer()
     private let externalIndicatorLayer = CALayer()
@@ -122,6 +124,14 @@ final class LiquidNotchCanvasView: NSView {
         bubbleShadowLayer.shadowOffset = CGSize(width: 0, height: -3)
         layer?.addSublayer(bubbleShadowLayer)
 
+        // Separate solid-black layers for neck, droplet, and island so overlapping paths
+        // NEVER cancel out under CGPath winding rules at any animation frame.
+        bubbleNeckLayer.fillColor = NSColor.black.cgColor
+        layer?.addSublayer(bubbleNeckLayer)
+
+        bubbleBodyLayer.fillColor = NSColor.black.cgColor
+        layer?.addSublayer(bubbleBodyLayer)
+
         islandLayer.fillColor = NSColor.black.cgColor
         islandLayer.shadowColor = NSColor.black.cgColor
         islandLayer.shadowOpacity = 0
@@ -129,17 +139,17 @@ final class LiquidNotchCanvasView: NSView {
         islandLayer.shadowOffset = CGSize(width: 0, height: -6)
         layer?.addSublayer(islandLayer)
 
-        rimLayer.fillColor = NSColor.clear.cgColor
-        rimLayer.strokeColor = NSColor.white.withAlphaComponent(0.11).cgColor
-        rimLayer.lineWidth = 0.75
-        rimLayer.opacity = 0
-        layer?.addSublayer(rimLayer)
-
         bubbleRimLayer.fillColor = NSColor.clear.cgColor
         bubbleRimLayer.strokeColor = NSColor.white.withAlphaComponent(0.13).cgColor
         bubbleRimLayer.lineWidth = 0.75
         bubbleRimLayer.opacity = 0
         layer?.addSublayer(bubbleRimLayer)
+
+        rimLayer.fillColor = NSColor.clear.cgColor
+        rimLayer.strokeColor = NSColor.white.withAlphaComponent(0.11).cgColor
+        rimLayer.lineWidth = 0.75
+        rimLayer.opacity = 0
+        layer?.addSublayer(rimLayer)
 
         externalIndicatorLayer.backgroundColor = NSColor.white.withAlphaComponent(0.28).cgColor
         externalIndicatorLayer.cornerRadius = 1.5
@@ -304,11 +314,15 @@ final class LiquidNotchCanvasView: NSView {
                 ? max(0, pointerDepthNormalizedY) * 3.8
                 : 0
 
-            bubbleAppearSpring.target = hasActiveBubble ? 1.0 : 0.0
+            // Keep the droplet absorbed inside the retracting drawer until the drawer almost reaches
+            // the physical notch, then spit the liquid droplet back out smoothly with a metaball stretch.
+            let drawerNearlyCollapsed = heightSpring.value <= Double(baseBarHeight) + 18.0
+            let shouldShowBubbleNow = hasActiveBubble && drawerNearlyCollapsed
+            bubbleAppearSpring.target = shouldShowBubbleNow ? 1.0 : 0.0
             let hoverCloseExtra: Double = (activeBubbleIsTask && isHoveringBubble) ? 22.0 : 0.0
             bubbleWidthSpring.target = Double(targetBubbleWidth) + hoverCloseExtra
             let bubbleScale: Double = isPressingBubble ? 0.94 : (isHoveringBubble ? 1.04 : 1.0)
-            bubbleHoverSpring.target = hasActiveBubble ? bubbleScale : 1.0
+            bubbleHoverSpring.target = shouldShowBubbleNow ? bubbleScale : 1.0
         }
     }
 
@@ -393,8 +407,9 @@ final class LiquidNotchCanvasView: NSView {
         active = jellyOffsetXSpring.step(dt: dt, response: 0.26, dampingRatio: 0.62) || active
         active = jellyDepthSpring.step(dt: dt, response: 0.28, dampingRatio: 0.60) || active
 
-        let bubbleResponse = hasActiveBubble ? 0.42 : 0.32
-        let bubbleDamping = hasActiveBubble ? 0.68 : 0.84
+        let isBubblingOut = bubbleAppearSpring.target > 0.5
+        let bubbleResponse = isBubblingOut ? 0.40 : (isExpanded ? 0.20 : 0.30)
+        let bubbleDamping = isBubblingOut ? 0.66 : (isExpanded ? 0.92 : 0.84)
         active = bubbleAppearSpring.step(
             dt: dt, response: bubbleResponse, dampingRatio: bubbleDamping,
             positionEpsilon: 0.002, velocityEpsilon: 0.01
@@ -436,7 +451,9 @@ final class LiquidNotchCanvasView: NSView {
         let maxDeltaH = max(1, expandedHeight - baseBarHeight)
         let expandProgress = min(max(Double(bodyH - baseBarHeight) / Double(maxDeltaH), 0), 1)
 
-        // Compute bottom-centered floating liquid bubble geometry + vertical metaball droplet neck.
+        // Compute bottom-centered floating liquid droplet anchored to the notch baseline (never riding
+        // down the expanding drawer!). As the drawer pours downward, the metaball bridge merges them
+        // and the obsidian island cleanly engulfs the droplet; on collapse, it spits back out at the end.
         let bubbleAppear = CGFloat(max(0, bubbleAppearSpring.value))
         let bubbleScale = CGFloat(max(0.45, (0.55 + 0.45 * min(bubbleAppear, 1.15)) * CGFloat(bubbleHoverSpring.value)))
         let rawBubbleH: CGFloat = 26
@@ -444,50 +461,63 @@ final class LiquidNotchCanvasView: NSView {
         let bH = rawBubbleH * bubbleScale
         let bW = rawBubbleW * bubbleScale
 
-        let notchBottomY = bodyRect.maxY
-        let startTopY = notchBottomY - bH * 0.85
-        let endTopY = notchBottomY + 7.0
+        let anchorNotchBottomY: CGFloat = isExpanded
+            ? baseBarHeight
+            : min(bodyRect.maxY, baseBarHeight + 12)
+        let startTopY = anchorNotchBottomY - bH * 0.85
+        let endTopY = anchorNotchBottomY + 7.0
         let bTopY = startTopY + (endTopY - startTopY) * bubbleAppear
         let bubbleRect = CGRect(x: centerX - bW * 0.5, y: bTopY, width: bW, height: bH)
 
-        let combinedPath = CGMutablePath()
-        combinedPath.addPath(notchPath)
+        // How far the droplet still protrudes below the live island body (0 once engulfed on expand).
+        let protrudingBelowIsland = Double(bubbleRect.maxY - bodyRect.maxY)
+        let exposedFactor = MotionCurves.smoothstep(edge0: 0.0, edge1: 6.0, x: protrudingBelowIsland)
 
-        if bubbleAppear > 0.015 {
+        if bubbleAppear > 0.015 && protrudingBelowIsland > 0.25 {
             let bubblePath = CGPath(
                 roundedRect: bubbleRect,
                 cornerWidth: bH * 0.5,
                 cornerHeight: bH * 0.5,
                 transform: nil
             )
-            combinedPath.addPath(bubblePath)
-
-            let gap = Double(bubbleRect.minY - notchBottomY)
+            let liveGap = Double(bubbleRect.minY - bodyRect.maxY)
             if let neckHalfW = MotionCurves.metaballNeckHalfHeight(
-                gap: gap,
+                gap: liveGap,
                 bubbleHeight: Double(min(bW * 0.72, 74)),
                 detachGap: 6.4
             ) {
-                let neckPath = Self.makeVerticalMetaballBridgePath(
+                bubbleNeckLayer.path = Self.makeVerticalMetaballBridgePath(
                     centerX: centerX,
-                    notchBottomY: notchBottomY,
+                    notchBottomY: bodyRect.maxY,
                     bubbleTopY: bubbleRect.minY,
                     bubbleWidth: bW,
                     neckHalfWidth: CGFloat(neckHalfW)
                 )
-                combinedPath.addPath(neckPath)
+                bubbleNeckLayer.opacity = 1
+            } else {
+                bubbleNeckLayer.path = nil
+                bubbleNeckLayer.opacity = 0
             }
 
+            bubbleBodyLayer.path = bubblePath
+            bubbleBodyLayer.opacity = 1
             bubbleShadowLayer.path = bubblePath
-            bubbleShadowLayer.opacity = Float(min(1, bubbleAppear * 1.15))
+            bubbleShadowLayer.opacity = Float(min(1, Double(bubbleAppear) * 1.15) * exposedFactor)
+            let detachedFactor = MotionCurves.smoothstep(edge0: 1.5, edge1: 6.5, x: liveGap)
             bubbleRimLayer.path = bubblePath
-            bubbleRimLayer.opacity = Float(MotionCurves.smoothstep(edge0: 0.45, edge1: 0.95, x: Double(bubbleAppear)))
-            liveBubbleHitRect = bubbleRect.insetBy(dx: -4, dy: -3)
+            bubbleRimLayer.opacity = Float(MotionCurves.smoothstep(edge0: 0.45, edge1: 0.95, x: Double(bubbleAppear)) * detachedFactor * exposedFactor)
 
-            bubbleHost.isHidden = false
+            liveBubbleHitRect = (!isExpanded && liveGap > 0) ? bubbleRect.insetBy(dx: -4, dy: -3) : .zero
+
+            let contentAlpha = MotionCurves.smoothstep(edge0: 0.28, edge1: 0.86, x: Double(bubbleAppear)) * exposedFactor
+            bubbleHost.isHidden = contentAlpha <= 0.01
             bubbleHost.frame = bubbleRect
-            bubbleHost.alphaValue = CGFloat(MotionCurves.smoothstep(edge0: 0.28, edge1: 0.86, x: Double(bubbleAppear)))
+            bubbleHost.alphaValue = CGFloat(contentAlpha)
         } else {
+            bubbleNeckLayer.path = nil
+            bubbleNeckLayer.opacity = 0
+            bubbleBodyLayer.path = nil
+            bubbleBodyLayer.opacity = 0
             bubbleShadowLayer.path = nil
             bubbleShadowLayer.opacity = 0
             bubbleRimLayer.path = nil
@@ -496,7 +526,7 @@ final class LiquidNotchCanvasView: NSView {
             bubbleHost.isHidden = true
         }
 
-        islandLayer.path = combinedPath
+        islandLayer.path = notchPath
         islandLayer.shadowOpacity = Float(expandProgress * 0.44)
 
         rimLayer.path = notchPath

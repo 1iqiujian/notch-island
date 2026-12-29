@@ -309,6 +309,7 @@ private final class ShelfDraggableFileView: NSView, NSDraggingSource {
         imageView.image = thumbnail
     }
 
+    override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {

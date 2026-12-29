@@ -158,6 +158,23 @@ struct NotchIslandSpecsRunner {
               (MotionCurves.metaballNeckHalfHeight(gap: 0, bubbleHeight: 26) ?? 0)
                   > (MotionCurves.metaballNeckHalfHeight(gap: 5, bubbleHeight: 26) ?? 0)
                   && MotionCurves.metaballNeckHalfHeight(gap: 9, bubbleHeight: 26) == nil)
+        let bridgeSubmerged = LiquidBridgeProfile.compute(gap: -0.001, bubbleWidth: 110)
+        let bridgeTouch = LiquidBridgeProfile.compute(gap: 0.001, bubbleWidth: 110)
+        let bridgeMid = LiquidBridgeProfile.compute(gap: 3.5, bubbleWidth: 110)
+        let bridgeNearSnap = LiquidBridgeProfile.compute(gap: 7.7, bubbleWidth: 110)
+        let bridgeNarrow = LiquidBridgeProfile.compute(gap: 2.0, bubbleWidth: 54)
+        check("Capillary bridge is C0-continuous across gap=0, pinches monotonically, tapers opacity before snap, and detaches cleanly",
+              bridgeSubmerged != nil && bridgeTouch != nil && bridgeMid != nil && bridgeNearSnap != nil && bridgeNarrow != nil
+                  && bridgeSubmerged!.isSubmerged && !bridgeTouch!.isSubmerged
+                  && abs(bridgeSubmerged!.xTop - bridgeTouch!.xTop) < 0.05
+                  && abs(bridgeSubmerged!.xAttach - bridgeTouch!.xAttach) < 0.05
+                  && abs(bridgeSubmerged!.yAttachOffset - bridgeTouch!.yAttachOffset) < 0.05
+                  && bridgeTouch!.neckHalfWidth > bridgeMid!.neckHalfWidth
+                  && bridgeMid!.neckHalfWidth > bridgeNearSnap!.neckHalfWidth
+                  && bridgeTouch!.opacity == 1.0 && bridgeNearSnap!.opacity < 0.6
+                  && bridgeNarrow!.xAttach <= 27.0 && bridgeNarrow!.xTop <= 80.0
+                  && LiquidBridgeProfile.compute(gap: 8.1, bubbleWidth: 110) == nil
+                  && LiquidBridgeProfile.compute(gap: -25.8, bubbleWidth: 110) == nil)
 
         // Weighted LIS minimal right-bar reorder planner specs
         let statsID = StatusEntryID(bundleIdentifier: "eu.exelban.Stats", appName: "Stats", axIdentifier: "", itemIndex: 0)

@@ -18,6 +18,7 @@ final class LiquidNotchCanvasView: NSView {
     private let islandLayer = CAShapeLayer()
     private let rimLayer = CAShapeLayer()
     private let bubbleShadowLayer = CAShapeLayer()
+    private let bubbleRimLayer = CAShapeLayer()
     private let drawerMaskLayer = CAShapeLayer()
     private let externalIndicatorLayer = CALayer()
 
@@ -116,9 +117,9 @@ final class LiquidNotchCanvasView: NSView {
     private func setupLayers() {
         bubbleShadowLayer.fillColor = NSColor.black.cgColor
         bubbleShadowLayer.shadowColor = NSColor.black.cgColor
-        bubbleShadowLayer.shadowOpacity = 0.28
-        bubbleShadowLayer.shadowRadius = 6
-        bubbleShadowLayer.shadowOffset = CGSize(width: 0, height: -2)
+        bubbleShadowLayer.shadowOpacity = 0.34
+        bubbleShadowLayer.shadowRadius = 7
+        bubbleShadowLayer.shadowOffset = CGSize(width: 0, height: -3)
         layer?.addSublayer(bubbleShadowLayer)
 
         islandLayer.fillColor = NSColor.black.cgColor
@@ -133,6 +134,12 @@ final class LiquidNotchCanvasView: NSView {
         rimLayer.lineWidth = 0.75
         rimLayer.opacity = 0
         layer?.addSublayer(rimLayer)
+
+        bubbleRimLayer.fillColor = NSColor.clear.cgColor
+        bubbleRimLayer.strokeColor = NSColor.white.withAlphaComponent(0.13).cgColor
+        bubbleRimLayer.lineWidth = 0.75
+        bubbleRimLayer.opacity = 0
+        layer?.addSublayer(bubbleRimLayer)
 
         externalIndicatorLayer.backgroundColor = NSColor.white.withAlphaComponent(0.28).cgColor
         externalIndicatorLayer.cornerRadius = 1.5
@@ -429,20 +436,19 @@ final class LiquidNotchCanvasView: NSView {
         let maxDeltaH = max(1, expandedHeight - baseBarHeight)
         let expandProgress = min(max(Double(bodyH - baseBarHeight) / Double(maxDeltaH), 0), 1)
 
-        // Compute budding right-side liquid bubble geometry + metaball neck bridge.
+        // Compute bottom-centered floating liquid bubble geometry + vertical metaball droplet neck.
         let bubbleAppear = CGFloat(max(0, bubbleAppearSpring.value))
         let bubbleScale = CGFloat(max(0.45, (0.55 + 0.45 * min(bubbleAppear, 1.15)) * CGFloat(bubbleHoverSpring.value)))
-        let rawBubbleH: CGFloat = min(26, max(22, baseBarHeight - 6))
+        let rawBubbleH: CGFloat = 26
         let rawBubbleW = CGFloat(max(Double(rawBubbleH), bubbleWidthSpring.value))
         let bH = rawBubbleH * bubbleScale
         let bW = rawBubbleW * bubbleScale
-        let bMidY = baseBarHeight * 0.5
 
-        let notchRightWall = bodyRect.maxX - topR
-        let startLeft = notchRightWall - bW * 0.85
-        let endLeft = notchRightWall + 9.0
-        let bLeft = startLeft + (endLeft - startLeft) * bubbleAppear
-        let bubbleRect = CGRect(x: bLeft, y: bMidY - bH * 0.5, width: bW, height: bH)
+        let notchBottomY = bodyRect.maxY
+        let startTopY = notchBottomY - bH * 0.85
+        let endTopY = notchBottomY + 7.0
+        let bTopY = startTopY + (endTopY - startTopY) * bubbleAppear
+        let bubbleRect = CGRect(x: centerX - bW * 0.5, y: bTopY, width: bW, height: bH)
 
         let combinedPath = CGMutablePath()
         combinedPath.addPath(notchPath)
@@ -456,22 +462,27 @@ final class LiquidNotchCanvasView: NSView {
             )
             combinedPath.addPath(bubblePath)
 
-            let gap = Double(bubbleRect.minX - notchRightWall)
-            if let neckHalf = MotionCurves.metaballNeckHalfHeight(gap: gap, bubbleHeight: Double(bH)) {
-                let neckPath = Self.makeMetaballBridgePath(
-                    notchWallX: notchRightWall,
-                    bubbleMinX: bubbleRect.minX,
+            let gap = Double(bubbleRect.minY - notchBottomY)
+            if let neckHalfW = MotionCurves.metaballNeckHalfHeight(
+                gap: gap,
+                bubbleHeight: Double(min(bW * 0.72, 74)),
+                detachGap: 6.4
+            ) {
+                let neckPath = Self.makeVerticalMetaballBridgePath(
+                    centerX: centerX,
+                    notchBottomY: notchBottomY,
                     bubbleTopY: bubbleRect.minY,
-                    bubbleBottomY: bubbleRect.maxY,
-                    bubbleRadius: bH * 0.5,
-                    neckHalfHeight: CGFloat(neckHalf)
+                    bubbleWidth: bW,
+                    neckHalfWidth: CGFloat(neckHalfW)
                 )
                 combinedPath.addPath(neckPath)
             }
 
             bubbleShadowLayer.path = bubblePath
             bubbleShadowLayer.opacity = Float(min(1, bubbleAppear * 1.15))
-            liveBubbleHitRect = bubbleRect.insetBy(dx: -4, dy: -4)
+            bubbleRimLayer.path = bubblePath
+            bubbleRimLayer.opacity = Float(MotionCurves.smoothstep(edge0: 0.45, edge1: 0.95, x: Double(bubbleAppear)))
+            liveBubbleHitRect = bubbleRect.insetBy(dx: -4, dy: -3)
 
             bubbleHost.isHidden = false
             bubbleHost.frame = bubbleRect
@@ -479,6 +490,8 @@ final class LiquidNotchCanvasView: NSView {
         } else {
             bubbleShadowLayer.path = nil
             bubbleShadowLayer.opacity = 0
+            bubbleRimLayer.path = nil
+            bubbleRimLayer.opacity = 0
             liveBubbleHitRect = .zero
             bubbleHost.isHidden = true
         }
@@ -595,29 +608,29 @@ final class LiquidNotchCanvasView: NSView {
         return path
     }
 
-    private static func makeMetaballBridgePath(
-        notchWallX: CGFloat,
-        bubbleMinX: CGFloat,
+    private static func makeVerticalMetaballBridgePath(
+        centerX: CGFloat,
+        notchBottomY: CGFloat,
         bubbleTopY: CGFloat,
-        bubbleBottomY: CGFloat,
-        bubbleRadius: CGFloat,
-        neckHalfHeight: CGFloat
+        bubbleWidth: CGFloat,
+        neckHalfWidth: CGFloat
     ) -> CGPath {
-        let midY = (bubbleTopY + bubbleBottomY) * 0.5
-        let leftX = notchWallX - 3.0
-        let rightX = bubbleMinX + bubbleRadius * 0.55
-        let pinchX = (notchWallX + bubbleMinX) * 0.5
+        let topY = notchBottomY - 3.0
+        let bottomY = bubbleTopY + 7.0
+        let pinchY = (notchBottomY + bubbleTopY) * 0.5
+        let anchorHalf = min(max(neckHalfWidth + 6.0, bubbleWidth * 0.34), 40.0)
+        let clampedNeck = min(neckHalfWidth, anchorHalf * 0.92)
 
         let path = CGMutablePath()
-        path.move(to: CGPoint(x: leftX, y: bubbleTopY + 0.5))
+        path.move(to: CGPoint(x: centerX - anchorHalf, y: topY))
         path.addQuadCurve(
-            to: CGPoint(x: rightX, y: bubbleTopY + 0.5),
-            control: CGPoint(x: pinchX, y: midY - neckHalfHeight)
+            to: CGPoint(x: centerX - anchorHalf * 0.85, y: bottomY),
+            control: CGPoint(x: centerX - clampedNeck, y: pinchY)
         )
-        path.addLine(to: CGPoint(x: rightX, y: bubbleBottomY - 0.5))
+        path.addLine(to: CGPoint(x: centerX + anchorHalf * 0.85, y: bottomY))
         path.addQuadCurve(
-            to: CGPoint(x: leftX, y: bubbleBottomY - 0.5),
-            control: CGPoint(x: pinchX, y: midY + neckHalfHeight)
+            to: CGPoint(x: centerX + anchorHalf, y: topY),
+            control: CGPoint(x: centerX + clampedNeck, y: pinchY)
         )
         path.closeSubpath()
         return path
@@ -660,8 +673,8 @@ final class LiquidNotchCanvasView: NSView {
         if !liveBubbleHitRect.isEmpty {
             var bubbleTrack = liveBubbleHitRect
             if activeBubbleIsTask {
-                // Cushion trailing edge so widening to reveal the hover × never triggers a premature mouseExited.
-                bubbleTrack.size.width += 24
+                // Cushion both sides symmetrically so widening to reveal the hover × never fires a premature mouseExited.
+                bubbleTrack = bubbleTrack.insetBy(dx: -14, dy: -2)
             }
             trackRect = trackRect.union(bubbleTrack)
         }

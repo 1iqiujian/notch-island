@@ -163,20 +163,14 @@ final class NotchIslandPanel: NSPanel {
         let centerX = CGFloat(geometry.notchMidX)
 
         if tightCollapsed {
-            // Strictly hug the physical notch (+ jelly margin) and right-side budding bubble only,
-            // leaving every pixel of the native right menu bar and desktop below 100% unobstructed.
-            let leftHalf: CGFloat = CGFloat(geometry.notchWidth) * 0.5 + 26
-            let rightBubbleExtra: CGFloat = switch bubble {
-            case .hud: 142
-            case .task: 158
-            case .unread(let summary):
-                (summary.totalBadge.displayText?.count ?? 0) >= 3 ? 84 : 76
-            case nil: 0
-            }
-            let rightHalf: CGFloat = CGFloat(geometry.notchWidth) * 0.5 + 26 + rightBubbleExtra
-            let minX = max(screenMinX, centerX - leftHalf)
-            let maxX = min(screenMaxX, centerX + rightHalf)
-            let height: CGFloat = CGFloat(geometry.barHeight) + 22
+            // All three budding bubble classes (AI task, HUD, unread) now drop cleanly beneath the physical notch,
+            // so the collapsed panel NEVER extends horizontally into the right menu bar.
+            let halfWidth = max(CGFloat(geometry.notchWidth) * 0.5 + 26, 118)
+            let minX = max(screenMinX, centerX - halfWidth)
+            let maxX = min(screenMaxX, centerX + halfWidth)
+            let height: CGFloat = bubble == nil
+                ? CGFloat(geometry.barHeight) + 22
+                : CGFloat(geometry.barHeight) + 54
             return CGRect(x: minX, y: screenTopY - height, width: max(120, maxX - minX), height: height)
         }
 

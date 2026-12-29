@@ -3,10 +3,12 @@ import NotchIslandDomain
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Compact status-bar-style icon tray inside Notch Island:
+/// pure status icons only (no Launchpad app titles, no heavy cards), tight horizontal strip layout,
+/// subtle hover feedback, in-place Mirrored Menus, and right-click pinning to the Rewritten Status Bar.
 struct TrayTabView: View {
-    private static let columns = 6
-    private static let cellWidth: CGFloat = 78
-    private static let cellHeight: CGFloat = 62
+    private static let columns = 10
+    private static let cellSize: CGFloat = 36
     private static let spacing: CGFloat = 6
 
     let controller: NotchIslandController
@@ -29,7 +31,7 @@ struct TrayTabView: View {
                             .padding(.horizontal, 20)
                     }
                     if !controller.drawerGridEntries.isEmpty {
-                        gridSection
+                        statusIconStripSection
                             .padding(.horizontal, 20)
                     }
                 }
@@ -39,15 +41,15 @@ struct TrayTabView: View {
     }
 
     private var emptyStateView: some View {
-        VStack(spacing: 8) {
+        HStack(spacing: 8) {
             if controller.isRefreshing {
                 ProgressView()
                     .controlSize(.small)
                     .tint(.white)
             } else {
-                Text("暂无发现的第三方状态栏应用")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color.white.opacity(0.55))
+                Text("暂无发现的状态栏图标")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color.white.opacity(0.48))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -56,32 +58,32 @@ struct TrayTabView: View {
     private var liveStripSection: some View {
         let entries = controller.drawerLiveStripEntries
         let rows = min(2, entries.count)
-        let height = CGFloat(rows) * 34 + CGFloat(max(0, rows - 1)) * 6 + 4
+        let height = CGFloat(rows) * 28 + CGFloat(max(0, rows - 1)) * 5 + 2
         return ScrollView {
-            VStack(spacing: 6) {
+            VStack(spacing: 5) {
                 ForEach(entries) { entry in
                     IslandLiveStripRow(entry: entry, controller: controller)
-                        .frame(height: 34)
+                        .frame(height: 28)
                 }
             }
-            .padding(.vertical, 2)
+            .padding(.vertical, 1)
         }
         .scrollBounceBehavior(.basedOnSize)
         .frame(height: height)
     }
 
-    private var gridSection: some View {
+    private var statusIconStripSection: some View {
         ScrollView {
             LazyVGrid(
-                columns: Array(repeating: GridItem(.fixed(Self.cellWidth), spacing: Self.spacing), count: Self.columns),
+                columns: Array(repeating: GridItem(.fixed(Self.cellSize), spacing: Self.spacing), count: Self.columns),
                 spacing: Self.spacing
             ) {
                 ForEach(controller.drawerGridEntries) { entry in
-                    IslandTrayEntryCell(entry: entry, controller: controller)
-                        .frame(width: Self.cellWidth, height: Self.cellHeight)
+                    StatusIconCell(entry: entry, controller: controller)
+                        .frame(width: Self.cellSize, height: Self.cellSize)
                 }
             }
-            .padding(.vertical, 4)
+            .padding(.vertical, 3)
             .onDrop(of: [.plainText], delegate: IslandGridContainerDropDelegate(controller: controller))
         }
         .defaultScrollAnchor(.top)
@@ -89,40 +91,36 @@ struct TrayTabView: View {
     }
 
     private var screenCaptureBanner: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Image(systemName: "record.circle")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(.orange)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("屏幕录制未授权 · Stats 等实时监控条将只显示应用图标")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.9))
-                Text("把 NotchIsland.app 拖入系统设置「屏幕录制」并重启即可")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.white.opacity(0.55))
-            }
+            Text("授予屏幕录制可显示实时监控条与像素级壁纸背景")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.86))
+                .lineLimit(1)
             Spacer(minLength: 0)
             Button("去授权") { controller.requestScreenCapturePermission() }
                 .buttonStyle(.plain)
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
                 .background(Color.orange.opacity(0.32), in: .capsule)
             Button("重启") { controller.relaunchApp() }
                 .buttonStyle(.plain)
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.75))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
                 .background(Color.white.opacity(0.10), in: .capsule)
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.11), in: .rect(cornerRadius: 12))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.11), in: .rect(cornerRadius: 10))
         .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.orange.opacity(0.26), lineWidth: 0.6)
                 .allowsHitTesting(false)
         }
     }
@@ -130,21 +128,20 @@ struct TrayTabView: View {
     private var settingsAndPermissionsView: some View {
         ScrollView {
             HStack(alignment: .top, spacing: 12) {
-                // Left column: Permissions + Drag chip
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 7) {
                     Text("系统权限")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.62))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.58))
 
                     permissionRow(
                         title: "辅助功能",
-                        detail: "必需 · 状态栏接管与 HUD 拦截",
+                        detail: "必需 · 状态栏图标与 HUD 接管",
                         granted: controller.isAccessibilityTrusted,
                         action: { controller.openAccessibilitySettings() }
                     )
                     permissionRow(
                         title: "屏幕录制",
-                        detail: "可选 · Stats 实时监控条画面",
+                        detail: "推荐 · 实时监控条与像素级壁纸融合",
                         granted: controller.hasScreenCapturePermission,
                         action: { controller.requestScreenCapturePermission() }
                     )
@@ -154,23 +151,22 @@ struct TrayTabView: View {
                         compact: false,
                         onRevealInFinder: { controller.revealAppInFinder() }
                     )
-                    .frame(height: 40)
+                    .frame(height: 38)
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         actionPill("重新检测") { controller.refreshEntriesAsync(report: true) }
                         actionPill("重启生效") { controller.relaunchApp() }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                // Right column: Preferences
-                VStack(alignment: .leading, spacing: 7) {
+                VStack(alignment: .leading, spacing: 6.5) {
                     Text("偏好设置")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.62))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.58))
 
                     settingToggleRow(
-                        title: "左区顶部黑边统一",
+                        title: "纯黑顶部隐藏刘海模式",
                         isOn: controller.state.showsLeftBezelBackdrop
                     ) { controller.toggleLeftBezelBackdrop() }
 
@@ -190,12 +186,13 @@ struct TrayTabView: View {
                     ) { controller.toggleLaunchAtLogin() }
 
                     HStack(spacing: 6) {
+                        actionPill("刷新背景") { controller.refreshBackdropAsync() }
                         if !controller.state.hiddenIDs.isEmpty {
-                            actionPill("恢复 \(controller.state.hiddenIDs.count) 个隐藏项") {
+                            actionPill("恢复 \(controller.state.hiddenIDs.count) 隐藏") {
                                 controller.unhideAllEntries()
                             }
                         }
-                        actionPill(controller.isOverlayBypassed ? "恢复覆盖层" : "临时隐身 ⌥⌘B") {
+                        actionPill(controller.isOverlayBypassed ? "恢复右栏" : "隐身 ⌥⌘B") {
                             controller.toggleOverlayBypass()
                         }
                     }
@@ -204,23 +201,23 @@ struct TrayTabView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, 22)
-            .padding(.vertical, 6)
+            .padding(.vertical, 4)
         }
         .scrollBounceBehavior(.basedOnSize)
     }
 
     private func permissionRow(title: String, detail: String, granted: Bool, action: @escaping () -> Void) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                .font(.system(size: 13))
+                .font(.system(size: 12.5))
                 .foregroundStyle(granted ? Color(red: 0.25, green: 0.88, blue: 0.48) : .orange)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.92))
                 Text(detail)
                     .font(.system(size: 9.5))
-                    .foregroundStyle(.white.opacity(0.5))
+                    .foregroundStyle(.white.opacity(0.48))
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
@@ -233,14 +230,14 @@ struct TrayTabView: View {
                     .buttonStyle(.plain)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 3)
                     .background(Color.accentColor.opacity(0.42), in: .capsule)
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .background(Color.white.opacity(0.06), in: .rect(cornerRadius: 10))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5.5)
+        .background(Color.white.opacity(0.06), in: .rect(cornerRadius: 9))
     }
 
     private func settingToggleRow(title: String, isOn: Bool, action: @escaping () -> Void) -> some View {
@@ -252,18 +249,18 @@ struct TrayTabView: View {
                 Spacer(minLength: 0)
                 Capsule()
                     .fill(isOn ? Color.accentColor : Color.white.opacity(0.18))
-                    .frame(width: 28, height: 16)
+                    .frame(width: 26, height: 15)
                     .overlay(alignment: isOn ? .trailing : .leading) {
                         Circle()
                             .fill(Color.white)
-                            .frame(width: 12, height: 12)
+                            .frame(width: 11, height: 11)
                             .padding(2)
                     }
                     .animation(.spring(response: 0.22, dampingFraction: 0.85), value: isOn)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(Color.white.opacity(0.06), in: .rect(cornerRadius: 9))
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 5.5)
+            .background(Color.white.opacity(0.06), in: .rect(cornerRadius: 8.5))
         }
         .buttonStyle(.plain)
     }
@@ -271,17 +268,17 @@ struct TrayTabView: View {
     private func actionPill(_ title: String, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
             .buttonStyle(.plain)
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(.white.opacity(0.88))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4.5)
-            .background(Color.white.opacity(0.11), in: .capsule)
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(.white.opacity(0.86))
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 4)
+            .background(Color.white.opacity(0.10), in: .capsule)
     }
 }
 
-// MARK: - Tray Entry Cell & Live Strip Row
+// MARK: - Minimal Icon-Only Status Bar Cell
 
-private struct IslandTrayEntryCell: View {
+private struct StatusIconCell: View {
     let entry: StatusEntry
     let controller: NotchIslandController
     @State private var isHovered = false
@@ -291,50 +288,39 @@ private struct IslandTrayEntryCell: View {
         let isPinnedRight = controller.state.isPinnedToRightBar(entry.id)
 
         AnchoredStatusEntryButton(entry: entry, controller: controller) {
-            VStack(spacing: 3) {
-                ZStack(alignment: .topTrailing) {
-                    Image(nsImage: controller.icon(for: entry))
-                        .resizable()
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: 32, height: 32)
+            ZStack {
+                Image(nsImage: controller.icon(for: entry))
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 24, height: 24)
+                    .scaleEffect(isHovered ? 1.09 : 1.0)
+                    .animation(.spring(response: 0.22, dampingFraction: 0.65), value: isHovered)
 
-                    if let text = badge.displayText {
-                        Text(text.isEmpty ? " " : text)
-                            .font(.system(size: 9, weight: .bold))
-                            .monospacedDigit()
-                            .foregroundStyle(.white)
-                            .frame(minWidth: text.isEmpty ? 8 : 15, minHeight: text.isEmpty ? 8 : 15)
-                            .padding(.horizontal, text.isEmpty ? 0 : 3)
-                            .background(Color(red: 0.96, green: 0.24, blue: 0.21), in: .capsule)
-                            .offset(x: 6, y: -3)
-                    } else if isPinnedRight {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 7.5, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(3)
-                            .background(Color.accentColor, in: .circle)
-                            .offset(x: 6, y: -3)
-                    }
+                if let text = badge.displayText {
+                    Text(text.isEmpty ? " " : text)
+                        .font(.system(size: 8.5, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .frame(minWidth: text.isEmpty ? 7 : 14, minHeight: text.isEmpty ? 7 : 14)
+                        .padding(.horizontal, text.isEmpty ? 0 : 2.5)
+                        .background(Color(red: 0.96, green: 0.24, blue: 0.21), in: .capsule)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        .padding(.top, 1)
+                        .padding(.trailing, 1)
                 }
-                .frame(height: 34)
 
-                Text(entry.appName)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.white.opacity(isHovered ? 0.95 : 0.7))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                if isPinnedRight {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 4, height: 4)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .padding(.bottom, 1.5)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.horizontal, 4)
-            .background(isHovered ? Color.white.opacity(0.12) : Color.white.opacity(0.03), in: .rect(cornerRadius: 12))
-            .overlay {
-                if entry.isOccludedByNotch {
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(Color.white.opacity(0.10), style: StrokeStyle(lineWidth: 0.6, dash: [3, 2]))
-                }
-            }
-            .contentShape(.rect(cornerRadius: 12))
+            .background(isHovered ? Color.white.opacity(0.14) : Color.clear, in: .rect(cornerRadius: 9))
+            .contentShape(.rect(cornerRadius: 9))
         }
         .onHover { isHovered = $0 }
         .onDrag {
@@ -359,41 +345,33 @@ private struct IslandLiveStripRow: View {
                         .resizable()
                         .interpolation(.high)
                         .scaledToFit()
-                        .frame(maxWidth: min(image.size.width, NotchWindowLayout.expandedWidth - 96), maxHeight: 26)
+                        .frame(maxWidth: min(image.size.width, NotchWindowLayout.expandedWidth - 88), maxHeight: 22)
                 } else {
                     Image(nsImage: controller.icon(for: entry))
                         .resizable()
                         .aspectRatio(contentMode: .fit)
-                        .frame(width: 18, height: 18)
+                        .frame(width: 16, height: 16)
                     Text(entry.appName)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.88))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.84))
                 }
                 Spacer(minLength: 0)
                 if controller.state.isPinnedToRightBar(entry.id) {
-                    Text("已钉右栏")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.18), in: .capsule)
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 5, height: 5)
                 }
             }
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(isHovered ? Color.white.opacity(0.12) : Color.white.opacity(0.06), in: .rect(cornerRadius: 10))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.6)
-                    .allowsHitTesting(false)
-            }
-            .contentShape(.rect(cornerRadius: 10))
+            .background(isHovered ? Color.white.opacity(0.11) : Color.white.opacity(0.05), in: .rect(cornerRadius: 8))
+            .contentShape(.rect(cornerRadius: 8))
         }
         .onHover { isHovered = $0 }
     }
 }
 
-// MARK: - Smooth Move-Only Grid Reorder Drop Delegates
+// MARK: - Smooth Move-Only Reorder Drop Delegates
 
 private struct IslandGridReorderDropDelegate: DropDelegate {
     let destination: StatusEntryID

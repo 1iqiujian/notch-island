@@ -1,6 +1,7 @@
 import AppKit
 import NotchIslandDomain
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ShelfTabView: View {
     let controller: NotchIslandController
@@ -17,12 +18,12 @@ struct ShelfTabView: View {
 
                 ScrollView {
                     LazyVGrid(
-                        columns: Array(repeating: GridItem(.flexible(minimum: 112), spacing: 8), count: 4),
+                        columns: Array(repeating: GridItem(.flexible(minimum: 94), spacing: 8), count: 4),
                         spacing: 8
                     ) {
                         ForEach(controller.shelfItems) { item in
                             ShelfItemCard(item: item, controller: controller)
-                                .frame(height: 96)
+                                .frame(height: 88)
                         }
                     }
                     .padding(.horizontal, 22)
@@ -32,6 +33,41 @@ struct ShelfTabView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .onDrop(of: [.fileURL, .png, .tiff], isTargeted: nil) { providers in
+            handleShelfDrop(providers: providers)
+        }
+    }
+
+    private func handleShelfDrop(providers: [NSItemProvider]) -> Bool {
+        var accepted = false
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                accepted = true
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let url: URL?
+                    if let data = item as? Data {
+                        url = URL(dataRepresentation: data, relativeTo: nil)
+                    } else if let direct = item as? URL {
+                        url = direct
+                    } else {
+                        url = nil
+                    }
+                    guard let url else { return }
+                    Task { @MainActor in
+                        controller.addDroppedFileURLs([url])
+                    }
+                }
+            } else if provider.canLoadObject(ofClass: NSImage.self) {
+                accepted = true
+                provider.loadObject(ofClass: NSImage.self) { object, _ in
+                    guard let image = object as? NSImage else { return }
+                    Task { @MainActor in
+                        controller.addDroppedImage(image)
+                    }
+                }
+            }
+        }
+        return accepted
     }
 
     private var emptyDropZone: some View {

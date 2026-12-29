@@ -2,7 +2,9 @@ import AppKit
 import NotchIslandDomain
 import SwiftUI
 
-/// Level-26 pure-black opaque overlay covering the Rewritten Status Bar to the right of the notch.
+/// Level-26 opaque overlay covering the Rewritten Status Bar to the right of the notch.
+/// Renders the wallpaper-matched backdrop sampled from desktop layers (`windowLayer < 0`)
+/// so the right bar unifies visually with the left native menu bar while blocking native icon bleed-through.
 final class RightStatusBarPanel: NSPanel {
     private weak var controller: NotchIslandController?
 
@@ -19,7 +21,7 @@ final class RightStatusBarPanel: NSPanel {
         level = NotchWindowLayout.rightBarLevel
         becomesKeyOnlyIfNeeded = true
         isOpaque = true
-        backgroundColor = .black
+        backgroundColor = .clear
         hasShadow = false
         hidesOnDeactivate = false
         isMovable = false
@@ -30,7 +32,6 @@ final class RightStatusBarPanel: NSPanel {
         let hosting = FirstMouseHostingView(rootView: RightStatusBarView(controller: controller))
         hosting.sizingOptions = []
         hosting.wantsLayer = true
-        hosting.layer?.backgroundColor = NSColor.black.cgColor
         contentView = hosting
     }
 
@@ -42,11 +43,11 @@ final class RightStatusBarPanel: NSPanel {
             orderOut(nil)
             return
         }
-        // Overlap 2pt under the notch edge so no pixel gap appears between the notch and right bar.
+        // Align flush with the right edge of the physical notch so the black notch edge stays razor clean.
         let rect = CGRect(
-            x: geometry.rightBarMinX - 2,
+            x: geometry.rightBarMinX,
             y: geometry.barMinY,
-            width: geometry.rightBarWidth + 2,
+            width: geometry.rightBarWidth,
             height: geometry.barHeight
         )
         if frame != rect {

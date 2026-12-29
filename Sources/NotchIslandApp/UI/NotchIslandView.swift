@@ -2,200 +2,16 @@ import AppKit
 import NotchIslandDomain
 import SwiftUI
 
-struct NotchIslandView: View {
+/// SwiftUI interior rendered inside the 120Hz GPU-masked obsidian drawer.
+struct NotchDrawerContentView: View {
     let controller: NotchIslandController
 
     private var barHeight: CGFloat { CGFloat(controller.activeDisplay.barHeight) }
-    private var notchWidth: CGFloat { CGFloat(controller.activeDisplay.notchWidth) }
-
-    private var islandWidth: CGFloat {
-        switch controller.islandState {
-        case .collapsed:
-            notchWidth + 20
-        case .compactActivity(.hud):
-            notchWidth + 184
-        case .compactActivity(.unread):
-            notchWidth + 124
-        case .expanded:
-            NotchWindowLayout.expandedWidth
-        }
-    }
-
-    private var islandHeight: CGFloat {
-        switch controller.islandState {
-        case .collapsed, .compactActivity:
-            barHeight
-        case .expanded:
-            controller.preferredDrawerHeight
-        }
-    }
-
-    private var topRadius: CGFloat {
-        controller.islandState.isExpanded ? 16 : 9
-    }
-
-    private var bottomRadius: CGFloat {
-        controller.islandState.isExpanded ? 24 : 11
-    }
-
-    private var springMotion: Animation? {
-        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            ? .easeInOut(duration: 0.16)
-            : .spring(response: 0.34, dampingFraction: 0.86)
-    }
+    private var activeTab: DrawerTab { controller.islandState.activeTab ?? .tray }
 
     var body: some View {
-        let shape = NotchShape(topCornerRadius: topRadius, bottomCornerRadius: bottomRadius)
         VStack(spacing: 0) {
-            ZStack(alignment: .top) {
-                shape
-                    .fill(Color.black)
-                    .overlay {
-                        if controller.islandState != .collapsed || !controller.activeDisplay.hasPhysicalNotch {
-                            shape.stroke(
-                                controller.isDragHoveringNotch
-                                    ? Color.accentColor.opacity(0.75)
-                                    : Color.white.opacity(controller.islandState.isExpanded ? 0.12 : 0.08),
-                                lineWidth: controller.isDragHoveringNotch ? 1.5 : 0.75
-                            )
-                        }
-                    }
-                    .shadow(
-                        color: Color.black.opacity(controller.islandState.isExpanded ? 0.55 : 0),
-                        radius: controller.islandState.isExpanded ? 14 : 0,
-                        y: controller.islandState.isExpanded ? 6 : 0
-                    )
-
-                islandContent
-            }
-            .frame(width: islandWidth, height: islandHeight, alignment: .top)
-            .clipShape(shape)
-            .contentShape(shape)
-            .onTapGesture {
-                if !controller.islandState.isExpanded {
-                    if case .compactActivity(.unread) = controller.islandState {
-                        controller.handleCompactUnreadClicked()
-                    } else {
-                        controller.expand(to: .tray)
-                    }
-                }
-            }
-            .animation(springMotion, value: controller.islandState)
-            .animation(springMotion, value: controller.preferredDrawerHeight)
-            .animation(.easeOut(duration: 0.15), value: controller.isDragHoveringNotch)
-
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .preferredColorScheme(.dark)
-    }
-
-    @ViewBuilder
-    private var islandContent: some View {
-        switch controller.islandState {
-        case .collapsed:
-            collapsedView
-        case .compactActivity(let activity):
-            compactActivityView(activity)
-        case .expanded(let tab):
-            expandedDrawerView(tab)
-        }
-    }
-
-    @ViewBuilder
-    private var collapsedView: some View {
-        if !controller.activeDisplay.hasPhysicalNotch {
-            // Subtle centered pill indicator on external non-notched displays so the trigger stays discoverable.
-            Capsule()
-                .fill(Color.white.opacity(0.24))
-                .frame(width: 30, height: 3)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-        } else {
-            Color.clear
-        }
-    }
-
-    @ViewBuilder
-    private func compactActivityView(_ activity: CompactActivity) -> some View {
-        switch activity {
-        case .hud(let event):
-            HStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    Image(systemName: event.symbolName)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(event.isMuted ? Color.orange : Color.white)
-                        .contentTransition(.symbolEffect(.replace))
-                }
-                .frame(width: 68, alignment: .center)
-                .padding(.leading, 12)
-
-                Spacer(minLength: notchWidth - 8)
-
-                HStack(spacing: 7) {
-                    GeometryReader { proxy in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(Color.white.opacity(0.18))
-                            Capsule()
-                                .fill(event.isMuted ? Color.orange : Color.white)
-                                .frame(width: max(4, proxy.size.width * CGFloat(event.isMuted ? 0 : event.value)))
-                                .animation(.spring(response: 0.2, dampingFraction: 0.9), value: event.value)
-                        }
-                    }
-                    .frame(width: 54, height: 4.5)
-
-                    Text(event.percentageText)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(Color.white.opacity(0.88))
-                        .frame(width: 30, alignment: .trailing)
-                }
-                .padding(.trailing, 14)
-            }
-            .frame(height: barHeight)
-
-        case .unread(let summary):
-            HStack(spacing: 0) {
-                HStack(spacing: 5) {
-                    if let leadID = summary.leadEntryID,
-                       let lead = controller.visibleEntries.first(where: { $0.id == leadID })
-                    {
-                        Image(nsImage: controller.icon(for: lead))
-                            .resizable()
-                            .interpolation(.high)
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: 17, height: 17)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
-                    } else {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 7, height: 7)
-                    }
-                }
-                .frame(width: 44, alignment: .center)
-                .padding(.leading, 12)
-
-                Spacer(minLength: notchWidth - 8)
-
-                HStack(spacing: 5) {
-                    Text(summary.totalBadge.displayText ?? "")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .monospacedDigit()
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color(red: 0.96, green: 0.24, blue: 0.21), in: .capsule)
-                }
-                .frame(width: 46, alignment: .center)
-                .padding(.trailing, 12)
-            }
-            .frame(height: barHeight)
-        }
-    }
-
-    private func expandedDrawerView(_ activeTab: DrawerTab) -> some View {
-        VStack(spacing: 0) {
-            // Leave the hardware notch area clear so no text or button sits behind the camera housing.
+            // Keep top clearance clear of the hardware camera housing.
             if let hud = controller.activeHUDEvent {
                 inlineHUDStrip(hud)
                     .frame(height: barHeight)
@@ -204,9 +20,9 @@ struct NotchIslandView: View {
                     .frame(height: barHeight + 2)
             }
 
-            drawerHeader(activeTab: activeTab)
+            drawerHeader
                 .padding(.horizontal, 22)
-                .frame(height: 34)
+                .frame(height: 30)
 
             Group {
                 switch activeTab {
@@ -221,11 +37,19 @@ struct NotchIslandView: View {
             .padding(.top, 4)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            drawerFooter
-                .padding(.horizontal, 24)
-                .frame(height: 22)
+            if let message = controller.statusMessage, !message.isEmpty {
+                Text(message)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.white.opacity(0.48))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 24)
+                    .frame(height: 18)
+            }
         }
-        .padding(.bottom, 6)
+        .padding(.bottom, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .preferredColorScheme(.dark)
     }
 
     private func inlineHUDStrip(_ event: HUDEvent) -> some View {
@@ -234,7 +58,7 @@ struct NotchIslandView: View {
             Image(systemName: event.symbolName)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(event.isMuted ? Color.orange : Color.white)
-            Spacer(minLength: notchWidth + 8)
+            Spacer(minLength: CGFloat(controller.activeDisplay.notchWidth) + 8)
             Text(event.percentageText)
                 .font(.system(size: 10.5, weight: .semibold))
                 .monospacedDigit()
@@ -243,59 +67,56 @@ struct NotchIslandView: View {
         }
     }
 
-    private func drawerHeader(activeTab: DrawerTab) -> some View {
+    private var drawerHeader: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 3) {
+            HStack(spacing: 2) {
                 ForEach(DrawerTab.allCases) { tab in
                     let isSelected = activeTab == tab && !controller.isSettingsExpanded
                     Button {
                         controller.selectTab(tab)
                     } label: {
-                        HStack(spacing: 4.5) {
+                        HStack(spacing: 4) {
                             Image(systemName: tab.symbolName)
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.system(size: 10, weight: .semibold))
                             Text(tab.title)
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 10.5, weight: .semibold))
                             if tab == .shelf && !controller.shelfItems.isEmpty {
                                 Text("\(controller.shelfItems.count)")
-                                    .font(.system(size: 9.5, weight: .bold))
+                                    .font(.system(size: 9, weight: .bold))
                                     .monospacedDigit()
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.white.opacity(isSelected ? 0.22 : 0.12), in: .capsule)
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 0.5)
+                                    .background(Color.white.opacity(isSelected ? 0.24 : 0.12), in: .capsule)
                             } else if tab == .tasks {
                                 Text("M2")
-                                    .font(.system(size: 8.5, weight: .bold))
-                                    .foregroundStyle(Color.white.opacity(0.55))
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 1)
+                                    .font(.system(size: 8, weight: .bold))
+                                    .foregroundStyle(Color.white.opacity(0.5))
+                                    .padding(.horizontal, 3.5)
+                                    .padding(.vertical, 0.5)
                                     .background(Color.white.opacity(0.08), in: .capsule)
                             }
                         }
-                        .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.6))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(
-                            isSelected ? Color.white.opacity(0.16) : Color.clear,
-                            in: .capsule
-                        )
+                        .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.55))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(isSelected ? Color.white.opacity(0.15) : Color.clear, in: .capsule)
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(2.5)
-            .background(Color.white.opacity(0.07), in: .capsule)
+            .padding(2)
+            .background(Color.white.opacity(0.06), in: .capsule)
 
             Spacer(minLength: 0)
 
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 headerIconButton(
                     controller.state.isDrawerPinned ? "pin.fill" : "pin",
-                    help: controller.state.isDrawerPinned ? "取消钉住（移出自动收起）" : "钉住抽屉保持展开",
+                    help: controller.state.isDrawerPinned ? "取消钉住" : "钉住抽屉保持展开",
                     active: controller.state.isDrawerPinned
                 ) { controller.toggleDrawerPinned() }
 
-                headerIconButton("arrow.clockwise", help: "刷新状态栏项") {
+                headerIconButton("arrow.clockwise", help: "刷新状态栏图标") {
                     controller.refreshEntriesAsync(report: true)
                 }
 
@@ -320,11 +141,11 @@ struct NotchIslandView: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(active ? Color.accentColor : Color.white.opacity(0.76))
-                .frame(width: 24, height: 24)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(active ? Color.accentColor : Color.white.opacity(0.72))
+                .frame(width: 22, height: 22)
                 .background(
-                    active ? Color.accentColor.opacity(0.20) : Color.white.opacity(0.08),
+                    active ? Color.accentColor.opacity(0.22) : Color.white.opacity(0.07),
                     in: .circle
                 )
         }
@@ -333,43 +154,97 @@ struct NotchIslandView: View {
     }
 
     private var tasksPlaceholderView: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 6) {
             Image(systemName: "terminal")
-                .font(.system(size: 22, weight: .medium))
+                .font(.system(size: 19, weight: .medium))
                 .foregroundStyle(Color.white.opacity(0.45))
             Text("AI 与终端任务胶囊（M2 阶段接入）")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.88))
-            Text("将通过本地非阻塞 Unix Socket + notch-ctl CLI 接入 Codex、Claude Code 与构建脚本，支持一键跳回原终端窗口。")
-                .font(.system(size: 11))
-                .foregroundStyle(Color.white.opacity(0.5))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.86))
+            Text("将通过本地 Unix Socket + notch-ctl 接入 Codex / Claude Code，并在刘海右侧生出状态胶囊泡泡。")
+                .font(.system(size: 10.5))
+                .foregroundStyle(Color.white.opacity(0.48))
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 380)
+                .frame(maxWidth: 340)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.horizontal, 24)
     }
+}
 
-    private var drawerFooter: some View {
-        HStack(spacing: 8) {
-            if let message = controller.statusMessage, !message.isEmpty {
-                Text(message)
-                    .font(.system(size: 10))
-                    .foregroundStyle(Color.white.opacity(0.52))
-                    .lineLimit(1)
-            } else {
-                Text(controller.isOverlayBypassed ? "覆盖层已临时隐身 · 按 ⌥⌘B 恢复" : "右击顶栏可快捷开关 · ⌥⌘B 临时隐身覆盖层")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Color.white.opacity(0.36))
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 0)
-            if controller.isAccessibilityTrusted {
-                Text("\(controller.visibleEntries.count) 应用")
-                    .font(.system(size: 10, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(Color.white.opacity(0.38))
+/// Content rendered inside the pure-black liquid bubble that buds to the right of the physical notch.
+struct BuddingBubbleContentView: View {
+    let controller: NotchIslandController
+
+    var body: some View {
+        Group {
+            switch controller.activeBuddingBubble {
+            case .hud(let event):
+                HStack(spacing: 7) {
+                    Image(systemName: event.symbolName)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(event.isMuted ? Color.orange : Color.white)
+                        .contentTransition(.symbolEffect(.replace))
+                        .frame(width: 14)
+
+                    GeometryReader { proxy in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.white.opacity(0.20))
+                            Capsule()
+                                .fill(event.isMuted ? Color.orange : Color.white)
+                                .frame(width: max(3, proxy.size.width * CGFloat(event.isMuted ? 0 : event.value)))
+                                .animation(.spring(response: 0.18, dampingFraction: 0.9), value: event.value)
+                        }
+                    }
+                    .frame(width: 48, height: 4)
+
+                    Text(event.percentageText)
+                        .font(.system(size: 10, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.white.opacity(0.9))
+                        .frame(width: 28, alignment: .trailing)
+                }
+                .padding(.horizontal, 10)
+
+            case .unread(let summary):
+                HStack(spacing: 5) {
+                    if let leadID = summary.leadEntryID,
+                       let lead = controller.visibleEntries.first(where: { $0.id == leadID })
+                    {
+                        Image(nsImage: controller.icon(for: lead))
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 16, height: 16)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    } else {
+                        Circle()
+                            .fill(Color(red: 0.96, green: 0.24, blue: 0.21))
+                            .frame(width: 7, height: 7)
+                    }
+
+                    if let text = summary.totalBadge.displayText, !text.isEmpty {
+                        Text(text)
+                            .font(.system(size: 10.5, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(Color(red: 0.96, green: 0.24, blue: 0.21), in: .capsule)
+                    } else {
+                        Circle()
+                            .fill(Color(red: 0.96, green: 0.24, blue: 0.21))
+                            .frame(width: 6.5, height: 6.5)
+                    }
+                }
+                .padding(.horizontal, 8)
+
+            case nil:
+                Color.clear
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .preferredColorScheme(.dark)
     }
 }

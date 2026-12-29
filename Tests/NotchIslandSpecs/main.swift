@@ -132,6 +132,31 @@ struct NotchIslandSpecsRunner {
         check("AX badge formatting preserves metrics with units",
               BadgeFormatter.badge(title: "button", description: "85%", appName: "Battery") == "85%")
 
+        // 120Hz Spring physics, subtle peak overshoot, metaball pinch-off, and backdrop tone specs
+        var unfurlSpring = Spring1D(value: 33, target: 190)
+        var peakHeight = 33.0
+        var settled = false
+        for _ in 0..<240 {
+            let moving = unfurlSpring.step(dt: 1.0 / 120.0, response: 0.37, dampingRatio: 0.70)
+            peakHeight = max(peakHeight, unfurlSpring.value)
+            if !moving {
+                settled = true
+                break
+            }
+        }
+        check("Unfurl spring exhibits a subtle peak overshoot before settling",
+              settled && peakHeight > 194.0 && peakHeight < 204.0 && unfurlSpring.value == 190.0)
+
+        let dampedOffset = MotionCurves.rubberband(10, limit: 7)
+        check("Rubberband resists smoothly inside its bound", dampedOffset > 0 && dampedOffset < 7)
+        check("Metaball bridge narrows with gap and pinches off cleanly",
+              (MotionCurves.metaballNeckHalfHeight(gap: 0, bubbleHeight: 26) ?? 0)
+                  > (MotionCurves.metaballNeckHalfHeight(gap: 5, bubbleHeight: 26) ?? 0)
+                  && MotionCurves.metaballNeckHalfHeight(gap: 9, bubbleHeight: 26) == nil)
+        check("Backdrop tone switches ink cleanly around 0.56 luminance",
+              MenuBarBackdropTone.fromLuminance(0.30) == .darkBackdropLightInk
+                  && MenuBarBackdropTone.fromLuminance(0.78) == .lightBackdropDarkInk)
+
         print("NotchIslandSpecs: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

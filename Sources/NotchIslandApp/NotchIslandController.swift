@@ -15,6 +15,10 @@ final class NotchIslandController {
     private(set) var systemStatus: SystemStatusSnapshot
     private(set) var shelfItems: [ShelfItem] = []
 
+    private(set) var rightBarBackdropImage: NSImage?
+    private(set) var rightBarFallbackColor: NSColor = NSColor(white: 0.90, alpha: 1)
+    private(set) var rightBarBackdropTone: MenuBarBackdropTone = .lightBackdropDarkInk
+
     private(set) var isAccessibilityTrusted = false
     private(set) var hasScreenCapturePermission = false
     private(set) var isRefreshing = false
@@ -77,6 +81,18 @@ final class NotchIslandController {
         )
     }
 
+    /// Active liquid bubble budding off the right edge of the physical notch (HUD takes priority over unread count).
+    var activeBuddingBubble: BuddingBubble? {
+        guard !islandState.isExpanded else { return nil }
+        if let hud = activeHUDEvent {
+            return .hud(hud)
+        }
+        if let unread = unreadSummary {
+            return .unread(unread)
+        }
+        return nil
+    }
+
     var isLaunchAtLoginEnabled: Bool {
         loginItemService.isEnabled
     }
@@ -89,38 +105,45 @@ final class NotchIslandController {
         draggedEntryID != nil
     }
 
+    var preferredDrawerWidth: CGFloat {
+        if (islandState.activeTab ?? .tray) == .tray && showsPermissionOrSettingsView {
+            return NotchWindowLayout.settingsExpandedWidth
+        }
+        return NotchWindowLayout.expandedWidth
+    }
+
     var preferredDrawerHeight: CGFloat {
-        let topClearance = CGFloat(activeDisplay.barHeight) + 6
-        let headerHeight: CGFloat = 34
-        let footerHeight: CGFloat = 22
+        let topClearance = CGFloat(activeDisplay.barHeight) + 4
+        let headerHeight: CGFloat = 30
+        let footerHeight: CGFloat = (statusMessage?.isEmpty == false) ? 18 : 0
 
         let bodyHeight: CGFloat
         switch islandState.activeTab ?? .tray {
         case .tray:
             if showsPermissionOrSettingsView {
-                bodyHeight = 256
+                bodyHeight = 236
             } else {
-                let banner: CGFloat = showsScreenCaptureBanner ? 84 : 0
+                let banner: CGFloat = showsScreenCaptureBanner ? 42 : 0
                 let stripRows = min(2, drawerLiveStripEntries.count)
-                let stripH: CGFloat = stripRows > 0 ? CGFloat(stripRows) * 34 + CGFloat(stripRows - 1) * 6 + 8 : 0
+                let stripH: CGFloat = stripRows > 0 ? CGFloat(stripRows) * 28 + CGFloat(stripRows - 1) * 5 + 8 : 0
                 let gridCount = drawerGridEntries.count
-                let gridRows = gridCount > 0 ? min(3, (gridCount + 5) / 6) : 0
-                let gridH: CGFloat = gridRows > 0 ? CGFloat(gridRows) * 62 + CGFloat(gridRows - 1) * 6 + 10 : 0
-                let entriesH = (stripH + gridH) > 0 ? (stripH + gridH) : 78
+                let gridRows = gridCount > 0 ? min(3, (gridCount + 9) / 10) : 0
+                let gridH: CGFloat = gridRows > 0 ? CGFloat(gridRows) * 36 + CGFloat(gridRows - 1) * 6 + 10 : 0
+                let entriesH = (stripH + gridH) > 0 ? (stripH + gridH) : 48
                 bodyHeight = banner + entriesH
             }
         case .shelf:
             if shelfItems.isEmpty {
-                bodyHeight = 148
+                bodyHeight = 128
             } else {
                 let rows = min(2, (shelfItems.count + 3) / 4)
-                bodyHeight = 36 + CGFloat(rows) * 96 + CGFloat(max(0, rows - 1)) * 8 + 12
+                bodyHeight = 36 + CGFloat(rows) * 88 + CGFloat(max(0, rows - 1)) * 8 + 10
             }
         case .tasks:
-            bodyHeight = 148
+            bodyHeight = 126
         }
 
-        return topClearance + headerHeight + bodyHeight + footerHeight + 10
+        return topClearance + headerHeight + bodyHeight + footerHeight + 12
     }
 
     // MARK: - Dependencies & Private Tasks
@@ -134,6 +157,7 @@ final class NotchIslandController {
     private struct CaptureRequest: Equatable {
         let targets: [CaptureTarget]
         let scaleFactor: CGFloat
+        let isDarkSurface: Bool
         let fastCadence: Bool
     }
 
@@ -145,6 +169,7 @@ final class NotchIslandController {
     @ObservationIgnored private let hudService: any SystemHUDIntercepting
     @ObservationIgnored private let fileShelfService: any FileShelfManaging
     @ObservationIgnored private let shortcutService: any GlobalShortcutMonitoring
+    @ObservationIgnored private let backdropService: any MenuBarBackdropSampling
     @ObservationIgnored private let loginItemService = LoginItemService()
 
     @ObservationIgnored private weak var islandPanel: NotchIslandPanel?
@@ -154,13 +179,12 @@ final class NotchIslandController {
     @ObservationIgnored private var discoveredEntries: [StatusEntry] = []
     @ObservationIgnored private var discoveryTask: Task<Void, Never>?
     @ObservationIgnored private var captureTask: Task<Void, Never>?
+    @ObservationIgnored private var backdropTask: Task<Void, Never>?
     @ObservationIgnored private var captureRequest: CaptureRequest?
     @ObservationIgnored private var retriedStreamIDs: Set<StatusEntryID> = []
     @ObservationIgnored private var badgeMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var badgeRefreshTask: Task<Void, Never>?
-    @ObservationIgnored private var displayMonitorTask: Task<Void, Never>?
-    @ObservationIgnored private var hoverExpandTask: Task<Void, Never>?
-    @ObservationIgnored private var hoverCollapseTask: Task<Void, Never>?
+    @ObservationIgnored private var fullscreenPeekTask: Task<Void, Never>?
     @ObservationIgnored private var hudDismissTask: Task<Void, Never>?
     @ObservationIgnored private var permissionPollTask: Task<Void, Never>?
     @ObservationIgnored private var entryActionTask: Task<Void, Never>?
@@ -170,7 +194,6 @@ final class NotchIslandController {
     @ObservationIgnored private var mirroredMenu: NSMenu?
     @ObservationIgnored private var draggedEntryID: StatusEntryID?
     @ObservationIgnored private var needsReorderSave = false
-    @ObservationIgnored private var isMouseInsideIsland = false
     @ObservationIgnored private var isShelfDragOutActive = false
     @ObservationIgnored private var isTerminating = false
 
@@ -179,6 +202,10 @@ final class NotchIslandController {
         onActivate: { [weak self] in
             self?.refreshActiveDisplayAndFullscreen()
             self?.refreshBadgesAsync()
+        },
+        onSpaceOrAppearanceChange: { [weak self] in
+            self?.refreshActiveDisplayAndFullscreen()
+            self?.refreshBackdropAsync()
         }
     )
 
@@ -192,7 +219,8 @@ final class NotchIslandController {
         systemStatusService: any SystemStatusMonitoring,
         hudService: any SystemHUDIntercepting,
         fileShelfService: any FileShelfManaging,
-        shortcutService: any GlobalShortcutMonitoring
+        shortcutService: any GlobalShortcutMonitoring,
+        backdropService: any MenuBarBackdropSampling
     ) {
         self.statusService = statusService
         self.persistence = persistence
@@ -202,10 +230,15 @@ final class NotchIslandController {
         self.hudService = hudService
         self.fileShelfService = fileShelfService
         self.shortcutService = shortcutService
+        self.backdropService = backdropService
 
         let loadedState = persistence.load()
         self.state = loadedState
         self.systemStatus = systemStatusService.currentSnapshot()
+
+        let isDarkSystem = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        self.rightBarFallbackColor = isDarkSystem ? NSColor(white: 0.14, alpha: 1) : NSColor(white: 0.90, alpha: 1)
+        self.rightBarBackdropTone = isDarkSystem ? .darkBackdropLightInk : .lightBackdropDarkInk
 
         if let screen = NotchWindowLayout.activeScreen() {
             self.activeDisplay = NotchWindowLayout.geometry(for: screen)
@@ -220,7 +253,6 @@ final class NotchIslandController {
             )
         }
 
-        // Restore explicitly pinned File Shelf paths that still exist on disk.
         self.shelfItems = loadedState.pinnedShelfPaths.compactMap { path in
             guard FileManager.default.fileExists(atPath: path) else { return nil }
             return ShelfItem(fileURL: URL(fileURLWithPath: path), origin: .droppedFile, isPinned: true)
@@ -250,11 +282,11 @@ final class NotchIslandController {
         shortcutService.start()
         fileShelfService.setAutoCaptureScreenshots(state.autoCaptureScreenshots)
         checkScreenCapturePermission()
+        refreshBackdropAsync()
         refreshEntriesAsync(report: false)
         startBadgeMonitor()
-        startDisplayAndFullscreenMonitor()
+        refreshActiveDisplayAndFullscreen(forceSync: true)
         syncHUDInterceptor()
-        syncWindows()
         if !isAccessibilityTrusted {
             expand(to: .tray)
         }
@@ -262,6 +294,7 @@ final class NotchIslandController {
 
     func handleScreenParametersChanged() {
         refreshActiveDisplayAndFullscreen(forceSync: true)
+        refreshBackdropAsync()
         refreshEntriesAsync(report: false)
         updateLiveCapture()
     }
@@ -275,10 +308,9 @@ final class NotchIslandController {
         shortcutService.stop()
         stopOutsideClickMonitor()
         stopPermissionPolling()
-        hoverExpandTask?.cancel()
-        hoverCollapseTask?.cancel()
         hudDismissTask?.cancel()
-        displayMonitorTask?.cancel()
+        fullscreenPeekTask?.cancel()
+        backdropTask?.cancel()
         discoveryTask?.cancel()
         badgeMonitorTask?.cancel()
         badgeRefreshTask?.cancel()
@@ -294,7 +326,26 @@ final class NotchIslandController {
         await statusService.waitForTemporaryRevealRestoration()
     }
 
-    // MARK: - Window & Display Coordination
+    // MARK: - Wallpaper-Matched Backdrop Sampling
+
+    func refreshBackdropAsync() {
+        guard !isTerminating else { return }
+        let geometry = activeDisplay
+        backdropTask?.cancel()
+        backdropTask = Task(priority: .utility) { [weak self, backdropService] in
+            let snapshot = await backdropService.sampleRightBarBackdrop(for: geometry)
+            guard !Task.isCancelled, let self else { return }
+            let toneChanged = self.rightBarBackdropTone != snapshot.tone
+            self.rightBarBackdropImage = snapshot.image
+            self.rightBarFallbackColor = snapshot.fallbackColor
+            self.rightBarBackdropTone = snapshot.tone
+            if toneChanged {
+                self.updateLiveCapture()
+            }
+        }
+    }
+
+    // MARK: - Window & Event-Driven Display Coordination (0% Idle CPU)
 
     func syncWindows() {
         guard !isTerminating else { return }
@@ -312,25 +363,12 @@ final class NotchIslandController {
         islandPanel?.update(
             geometry: activeDisplay,
             state: islandState,
+            bubble: activeBuddingBubble,
+            preferredDrawerWidth: preferredDrawerWidth,
             preferredDrawerHeight: preferredDrawerHeight,
+            dragHovering: isDragHoveringNotch,
             visible: showIsland
         )
-    }
-
-    private func startDisplayAndFullscreenMonitor() {
-        displayMonitorTask?.cancel()
-        displayMonitorTask = Task { [weak self] in
-            let clock = ContinuousClock()
-            while !Task.isCancelled, let self, !self.isTerminating {
-                do {
-                    try await clock.sleep(for: .milliseconds(450))
-                } catch {
-                    return
-                }
-                guard !Task.isCancelled, !self.isTerminating else { return }
-                self.refreshActiveDisplayAndFullscreen()
-            }
-        }
     }
 
     private func refreshActiveDisplayAndFullscreen(forceSync: Bool = false) {
@@ -340,6 +378,7 @@ final class NotchIslandController {
             if nextGeometry != activeDisplay {
                 activeDisplay = nextGeometry
                 needsSync = true
+                refreshBackdropAsync()
             }
         }
 
@@ -352,16 +391,39 @@ final class NotchIslandController {
             updateLiveCapture()
         }
 
+        updateFullscreenPeekWatcher(active: menuHidden)
+
         if needsSync {
             syncWindows()
         }
     }
 
-    // MARK: - Island State Transitions
+    /// Runs a gentle check ONLY while inside a true fullscreen Space so cursor top-edge peeks reveal the island.
+    /// Zero polling on normal desktop Spaces.
+    private func updateFullscreenPeekWatcher(active: Bool) {
+        guard active, !isTerminating else {
+            fullscreenPeekTask?.cancel()
+            fullscreenPeekTask = nil
+            return
+        }
+        guard fullscreenPeekTask == nil else { return }
+        fullscreenPeekTask = Task { [weak self] in
+            let clock = ContinuousClock()
+            while !Task.isCancelled, let self, !self.isTerminating {
+                do {
+                    try await clock.sleep(for: .milliseconds(700))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, !self.isTerminating else { return }
+                self.refreshActiveDisplayAndFullscreen()
+            }
+        }
+    }
+
+    // MARK: - Click-to-Expand & Drag-to-Shelf State Machine
 
     func expand(to tab: DrawerTab? = nil) {
-        hoverExpandTask?.cancel()
-        hoverCollapseTask?.cancel()
         let targetTab = tab ?? islandState.activeTab ?? .tray
         let wasExpanded = islandState.isExpanded
         islandState = .expanded(targetTab)
@@ -382,8 +444,6 @@ final class NotchIslandController {
     }
 
     func collapseNow() {
-        hoverExpandTask?.cancel()
-        hoverCollapseTask?.cancel()
         guard islandState.isExpanded else { return }
         isSettingsExpanded = false
         isDragHoveringNotch = false
@@ -392,7 +452,7 @@ final class NotchIslandController {
         mirroredMenu?.cancelTracking()
         statusService.restoreTemporaryReveal()
         finishGridDrag()
-        applyRestingIslandState()
+        islandState = .collapsed
         syncWindows()
         updateLiveCapture()
     }
@@ -405,118 +465,52 @@ final class NotchIslandController {
         }
     }
 
-    private func applyRestingIslandState() {
-        if let hud = activeHUDEvent {
-            islandState = .compactActivity(.hud(hud))
-        } else if let unread = unreadSummary {
-            islandState = .compactActivity(.unread(unread))
-        } else {
-            islandState = .collapsed
-        }
-    }
-
-    // MARK: - Hover & Drag Triggers (200ms Anti-Accidental Hover / 0ms Drag-to-Shelf)
-
-    func handleIslandMouseEntered() {
-        isMouseInsideIsland = true
-        hoverCollapseTask?.cancel()
-        hoverCollapseTask = nil
-        guard !islandState.isExpanded else { return }
-
-        hoverExpandTask?.cancel()
-        hoverExpandTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(200))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled, let self, self.isMouseInsideIsland, !self.islandState.isExpanded else { return }
-            self.expand(to: .tray)
-        }
-    }
-
-    func handleIslandMouseExited() {
-        isMouseInsideIsland = false
-        hoverExpandTask?.cancel()
-        hoverExpandTask = nil
-
-        guard islandState.isExpanded,
-              !state.isDrawerPinned,
-              !showsPermissionOrSettingsView,
-              mirroredMenu == nil,
-              entryActionTask == nil,
-              !isGridDragging,
-              !isDragHoveringNotch,
-              !isShelfDragOutActive
-        else { return }
-
-        hoverCollapseTask?.cancel()
-        hoverCollapseTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(280))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled,
-                  let self,
-                  !self.isMouseInsideIsland,
-                  self.islandState.isExpanded,
-                  !self.state.isDrawerPinned,
-                  !self.showsPermissionOrSettingsView,
-                  self.mirroredMenu == nil,
-                  self.entryActionTask == nil,
-                  !self.isGridDragging,
-                  !self.isDragHoveringNotch,
-                  !self.isShelfDragOutActive
-            else { return }
-            self.collapseNow()
-        }
-    }
-
     func handleDragEnteredNotch() {
         isDragHoveringNotch = true
-        hoverExpandTask?.cancel()
-        hoverCollapseTask?.cancel()
         expand(to: .shelf)
     }
 
     func handleDragExitedNotch() {
         isDragHoveringNotch = false
+        syncWindows()
     }
 
-    func handleCompactUnreadClicked() {
-        if let leadID = unreadSummary?.leadEntryID,
-           let entry = visibleEntries.first(where: { $0.id == leadID }),
-           let app = NSRunningApplication(processIdentifier: entry.pid)
-        {
-            app.activate()
-            statusMessage = "已切换到 \(entry.appName)"
-        } else {
+    func handleBuddingBubbleClicked() {
+        guard let bubble = activeBuddingBubble else {
+            expand(to: .tray)
+            return
+        }
+        switch bubble {
+        case .unread(let summary):
+            if let leadID = summary.leadEntryID,
+               let entry = visibleEntries.first(where: { $0.id == leadID }),
+               let app = NSRunningApplication(processIdentifier: entry.pid)
+            {
+                app.activate()
+                statusMessage = "已切换到 \(entry.appName)"
+            } else {
+                expand(to: .tray)
+            }
+        case .hud:
             expand(to: .tray)
         }
     }
 
-    // MARK: - HUD Events
+    // MARK: - HUD Events (Budding Status Capsule Bubble)
 
     func presentHUDEvent(_ event: HUDEvent) {
         activeHUDEvent = event
-        if !islandState.isExpanded {
-            islandState = .compactActivity(.hud(event))
-            syncWindows()
-        }
+        syncWindows()
         hudDismissTask?.cancel()
         hudDismissTask = Task { [weak self] in
             do {
-                try await Task.sleep(for: .milliseconds(1_600))
+                try await Task.sleep(for: .milliseconds(1_650))
             } catch {
                 return
             }
             guard !Task.isCancelled, let self else { return }
             self.activeHUDEvent = nil
-            if !self.islandState.isExpanded {
-                self.applyRestingIslandState()
-                self.syncWindows()
-            }
+            self.syncWindows()
         }
     }
 
@@ -624,7 +618,7 @@ final class NotchIslandController {
 
     func toggleOverlayBypass() {
         isOverlayBypassed.toggle()
-        statusMessage = isOverlayBypassed ? "已临时隐藏右栏覆盖层（再按 ⌥⌘B 恢复）" : "已恢复重写状态栏"
+        statusMessage = isOverlayBypassed ? "已临时隐藏右栏覆盖层（按 ⌥⌘B 恢复）" : "已恢复重写状态栏"
         syncWindows()
         updateLiveCapture()
     }
@@ -635,7 +629,7 @@ final class NotchIslandController {
         let next = !state.isDrawerPinned
         reconcile { $0.isDrawerPinned = next }
         updateOutsideClickMonitor()
-        statusMessage = next ? "已钉住抽屉（保持展开）" : "已取消钉住（移出自动收起）"
+        statusMessage = next ? "已钉住抽屉（保持展开）" : "已取消钉住"
     }
 
     func toggleSettingsView() {
@@ -656,8 +650,9 @@ final class NotchIslandController {
 
     func toggleLeftBezelBackdrop() {
         reconcile { $0.showsLeftBezelBackdrop.toggle() }
-        statusMessage = state.showsLeftBezelBackdrop ? "已开启左区顶部黑边统一" : "已关闭左区顶部黑边统一"
+        statusMessage = state.showsLeftBezelBackdrop ? "已切换为纯黑顶部隐藏刘海模式" : "已恢复左栏统一壁纸质感"
         syncWindows()
+        updateLiveCapture()
     }
 
     func toggleAutoCaptureScreenshots() {
@@ -713,7 +708,11 @@ final class NotchIslandController {
     }
 
     private func checkScreenCapturePermission() {
+        let hadPermission = hasScreenCapturePermission
         hasScreenCapturePermission = captureService.hasScreenCapturePermission()
+        if hasScreenCapturePermission && !hadPermission {
+            refreshBackdropAsync()
+        }
     }
 
     private func updatePermissionPolling() {
@@ -747,7 +746,7 @@ final class NotchIslandController {
         permissionPollTask = nil
     }
 
-    // MARK: - FloatBar Tray Engine (Discovery, Badges, Live Strips, Mirrored Menu)
+    // MARK: - FloatBar Tray Engine
 
     func refreshEntriesAsync(report: Bool = true) {
         let wasTrusted = isAccessibilityTrusted
@@ -780,7 +779,7 @@ final class NotchIslandController {
             self.reconcile()
             if report {
                 self.updateLiveCapture(retryMissing: true)
-                self.statusMessage = "已刷新 \(self.visibleEntries.count) 个应用项"
+                self.statusMessage = "已刷新 \(self.visibleEntries.count) 个状态栏图标"
             }
         }
     }
@@ -839,10 +838,6 @@ final class NotchIslandController {
     func toggleBadgeMuted(for entry: StatusEntry) {
         let next = !state.isBadgeMuted(entry.id)
         reconcile { $0.setBadgeMuted(next, for: entry.id) }
-        if !islandState.isExpanded {
-            applyRestingIslandState()
-            syncWindows()
-        }
         statusMessage = next ? "已忽略 \(entry.appName) 红点通知" : "已恢复 \(entry.appName) 红点通知"
     }
 
@@ -897,9 +892,6 @@ final class NotchIslandController {
         visibleEntries = visible
         if changed {
             persistence.save(next)
-        }
-        if !islandState.isExpanded {
-            applyRestingIslandState()
         }
         syncWindows()
         refreshBadgesAsync()
@@ -967,7 +959,7 @@ final class NotchIslandController {
         }
     }
 
-    // MARK: - Live Strip Capture (Always Pure Dark OLED Surface)
+    // MARK: - Live Strip Capture (Adaptive Dark/Light Contrast)
 
     func updateLiveCapture(retryMissing: Bool = false) {
         guard !isTerminating else { return }
@@ -998,9 +990,13 @@ final class NotchIslandController {
         }
 
         let scale = NotchWindowLayout.screen(for: activeDisplay.displayID)?.backingScaleFactor ?? 2
+        let isDarkSurface = islandState == .expanded(.tray)
+            ? true
+            : (state.showsLeftBezelBackdrop || rightBarBackdropTone.isDarkBackdrop)
         let request = CaptureRequest(
             targets: visibleDesired.map { CaptureTarget(id: $0.id, pid: $0.pid, frame: $0.frame) },
             scaleFactor: scale,
+            isDarkSurface: isDarkSurface,
             fastCadence: islandState == .expanded(.tray)
         )
         guard request != captureRequest else { return }
@@ -1010,7 +1006,7 @@ final class NotchIslandController {
             await captureService.updateActiveStreams(
                 entries: visibleDesired,
                 scaleFactor: scale,
-                isDarkSurface: true,
+                isDarkSurface: isDarkSurface,
                 fastCadence: request.fastCadence
             ) { [weak self] id, image in
                 self?.liveStripImages[id] = image
@@ -1026,7 +1022,7 @@ final class NotchIslandController {
         refreshEntriesAsync(report: false)
     }
 
-    // MARK: - Badge Monitor
+    // MARK: - Low-Overhead Badge Monitor (5s cadence + instant on app activation)
 
     private func startBadgeMonitor() {
         badgeMonitorTask?.cancel()
@@ -1034,7 +1030,7 @@ final class NotchIslandController {
             let clock = ContinuousClock()
             while !Task.isCancelled, let self, !self.isTerminating {
                 do {
-                    try await clock.sleep(for: .seconds(2.5))
+                    try await clock.sleep(for: .seconds(5))
                 } catch {
                     return
                 }
@@ -1049,23 +1045,17 @@ final class NotchIslandController {
         guard !entries.isEmpty else {
             if !entryBadges.isEmpty {
                 entryBadges = [:]
-                if !islandState.isExpanded {
-                    applyRestingIslandState()
-                    syncWindows()
-                }
+                syncWindows()
             }
             return
         }
         badgeRefreshTask?.cancel()
-        badgeRefreshTask = Task { [weak self, badgeService] in
+        badgeRefreshTask = Task(priority: .utility) { [weak self, badgeService] in
             let updated = await badgeService.readBadges(for: entries)
             guard !Task.isCancelled, let self else { return }
             guard updated != self.entryBadges else { return }
             self.entryBadges = updated
-            if !self.islandState.isExpanded {
-                self.applyRestingIslandState()
-                self.syncWindows()
-            }
+            self.syncWindows()
         }
     }
 

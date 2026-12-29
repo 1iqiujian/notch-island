@@ -5,41 +5,69 @@ import SwiftUI
 struct RightStatusBarView: View {
     let controller: NotchIslandController
 
+    private var isDarkBackdrop: Bool {
+        controller.state.showsLeftBezelBackdrop || controller.rightBarBackdropTone.isDarkBackdrop
+    }
+
+    private var primaryInk: Color {
+        isDarkBackdrop ? Color.white.opacity(0.94) : Color.black.opacity(0.86)
+    }
+
+    private var mutedInk: Color {
+        isDarkBackdrop ? Color.white.opacity(0.45) : Color.black.opacity(0.38)
+    }
+
+    private var hoverFill: Color {
+        isDarkBackdrop ? Color.white.opacity(0.16) : Color.black.opacity(0.08)
+    }
+
+    private var pillFill: Color {
+        isDarkBackdrop ? Color.white.opacity(0.16) : Color.black.opacity(0.09)
+    }
+
+    private var dividerColor: Color {
+        isDarkBackdrop ? Color.white.opacity(0.22) : Color.black.opacity(0.16)
+    }
+
+    private var inkShadow: Color {
+        isDarkBackdrop ? Color.black.opacity(0.30) : Color.clear
+    }
+
     var body: some View {
         ZStack {
-            Color.black
+            backdropLayer
             RightBarContextMenuBridge(controller: controller)
 
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Spacer(minLength: 6)
 
                 // Up to 2 user-pinned third-party FloatBar entries (Live Strip or compact icon).
                 if !controller.pinnedRightBarEntries.isEmpty {
                     HStack(spacing: 4) {
                         ForEach(controller.pinnedRightBarEntries) { entry in
-                            PinnedRightBarItemView(entry: entry, controller: controller)
+                            PinnedRightBarItemView(entry: entry, controller: controller, hoverFill: hoverFill)
                         }
                     }
 
                     Rectangle()
-                        .fill(Color.white.opacity(0.18))
+                        .fill(dividerColor)
                         .frame(width: 1, height: 12)
                         .padding(.horizontal, 4)
                 }
 
-                // Compact rewritten native system widgets (clicking forwards AXPress to native macOS panels).
-                RightBarSystemPill(help: "切换输入法（⌥点击打开键盘设置）") { option in
+                // Compact rewritten system widgets matching native macOS left-bar ink & optical weight.
+                RightBarSystemPill(hoverFill: hoverFill, help: "切换输入法（⌥点击打开键盘设置）") { option in
                     controller.handleSystemWidgetClick(.inputSource, optionPressed: option)
                 } content: {
                     Text(controller.systemStatus.inputSourceLabel)
                         .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.92))
+                        .foregroundStyle(primaryInk)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
-                        .background(Color.white.opacity(0.13), in: .rect(cornerRadius: 4.5))
+                        .background(pillFill, in: .rect(cornerRadius: 4.5))
                 }
 
-                RightBarSystemPill(help: "Wi-Fi（点击打开系统面板，⌥点击打开网络设置）") { option in
+                RightBarSystemPill(hoverFill: hoverFill, help: "Wi-Fi（点击打开系统面板，⌥点击打开网络设置）") { option in
                     controller.handleSystemWidgetClick(.wifi, optionPressed: option)
                 } content: {
                     Image(
@@ -48,45 +76,50 @@ struct RightStatusBarView: View {
                             ? Double(controller.systemStatus.wifiSignalBars) / 3.0
                             : nil
                     )
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(
-                            controller.systemStatus.isWiFiPoweredOn && controller.systemStatus.isWiFiConnected
-                                ? Color.white.opacity(0.92)
-                                : Color.white.opacity(0.45)
-                        )
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(
+                        controller.systemStatus.isWiFiPoweredOn && controller.systemStatus.isWiFiConnected
+                            ? primaryInk
+                            : mutedInk
+                    )
+                    .shadow(color: inkShadow, radius: 0.8, y: 0.5)
                 }
 
                 if let pct = controller.systemStatus.batteryPercentage {
-                    RightBarSystemPill(help: "电池 \(pct)%（点击打开系统面板，⌥点击打开电池设置）") { option in
+                    RightBarSystemPill(hoverFill: hoverFill, help: "电池 \(pct)%（点击打开系统面板，⌥点击打开电池设置）") { option in
                         controller.handleSystemWidgetClick(.battery, optionPressed: option)
                     } content: {
                         HStack(spacing: 3.5) {
                             Text("\(pct)%")
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(.system(size: 12, weight: .medium))
                                 .monospacedDigit()
-                                .foregroundStyle(.white.opacity(0.9))
+                                .foregroundStyle(primaryInk)
+                                .shadow(color: inkShadow, radius: 0.8, y: 0.5)
                             Image(systemName: batterySymbol(percentage: pct))
                                 .font(.system(size: 13.5, weight: .regular))
                                 .foregroundStyle(batteryTint(percentage: pct))
+                                .shadow(color: inkShadow, radius: 0.8, y: 0.5)
                         }
                     }
                 }
 
-                RightBarSystemPill(help: "控制中心（点击打开原生控制中心）") { option in
+                RightBarSystemPill(hoverFill: hoverFill, help: "控制中心（点击打开原生控制中心）") { option in
                     controller.handleSystemWidgetClick(.controlCenter, optionPressed: option)
                 } content: {
                     Image(systemName: "switch.2")
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.9))
+                        .foregroundStyle(primaryInk)
+                        .shadow(color: inkShadow, radius: 0.8, y: 0.5)
                 }
 
-                RightBarSystemPill(help: "时钟与通知中心（点击打开通知中心）") { option in
+                RightBarSystemPill(hoverFill: hoverFill, help: "时钟与通知中心（点击打开通知中心）") { option in
                     controller.handleSystemWidgetClick(.clock, optionPressed: option)
                 } content: {
                     Text(controller.systemStatus.clockText)
                         .font(.system(size: 12.5, weight: .medium))
                         .monospacedDigit()
-                        .foregroundStyle(.white.opacity(0.95))
+                        .foregroundStyle(primaryInk)
+                        .shadow(color: inkShadow, radius: 0.8, y: 0.5)
                         .lineLimit(1)
                 }
             }
@@ -94,7 +127,22 @@ struct RightStatusBarView: View {
             .padding(.trailing, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder
+    private var backdropLayer: some View {
+        if controller.state.showsLeftBezelBackdrop {
+            Color.black
+        } else if let backdrop = controller.rightBarBackdropImage {
+            Image(nsImage: backdrop)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFill()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+        } else {
+            Color(nsColor: controller.rightBarFallbackColor)
+        }
     }
 
     private var wifiSymbol: String {
@@ -118,16 +166,19 @@ struct RightStatusBarView: View {
 
     private func batteryTint(percentage: Int) -> Color {
         if controller.systemStatus.isBatteryCharging {
-            return Color(red: 0.25, green: 0.88, blue: 0.48)
+            return isDarkBackdrop
+                ? Color(red: 0.25, green: 0.88, blue: 0.48)
+                : Color(red: 0.12, green: 0.64, blue: 0.30)
         }
         if percentage <= 20 {
-            return Color(red: 1.0, green: 0.38, blue: 0.34)
+            return Color(red: 0.94, green: 0.25, blue: 0.22)
         }
-        return Color.white.opacity(0.9)
+        return primaryInk
     }
 }
 
 private struct RightBarSystemPill<Content: View>: View {
+    let hoverFill: Color
     let help: String
     let action: (_ optionPressed: Bool) -> Void
     @ViewBuilder let content: () -> Content
@@ -140,7 +191,7 @@ private struct RightBarSystemPill<Content: View>: View {
             content()
                 .padding(.horizontal, 5.5)
                 .frame(height: 22)
-                .background(isHovered ? Color.white.opacity(0.14) : Color.clear, in: .rect(cornerRadius: 6))
+                .background(isHovered ? hoverFill : Color.clear, in: .rect(cornerRadius: 6))
                 .contentShape(.rect(cornerRadius: 6))
         }
         .buttonStyle(.plain)
@@ -152,6 +203,7 @@ private struct RightBarSystemPill<Content: View>: View {
 private struct PinnedRightBarItemView: View {
     let entry: StatusEntry
     let controller: NotchIslandController
+    let hoverFill: Color
     @State private var isHovered = false
 
     var body: some View {
@@ -186,7 +238,7 @@ private struct PinnedRightBarItemView: View {
                 }
             }
             .frame(height: 22)
-            .background(isHovered ? Color.white.opacity(0.14) : Color.clear, in: .rect(cornerRadius: 6))
+            .background(isHovered ? hoverFill : Color.clear, in: .rect(cornerRadius: 6))
             .contentShape(.rect(cornerRadius: 6))
         }
         .onHover { isHovered = $0 }
@@ -226,10 +278,11 @@ private final class RightBarMenuView: NSView {
         guard let controller else { return nil }
         let menu = NSMenu()
         menu.addItem(item("展开灵动岛", #selector(toggleIsland)))
+        menu.addItem(item("刷新壁纸背景匹配", #selector(refreshBackdrop)))
         menu.addItem(item("偏好设置与权限引导…", #selector(openSettings)))
         menu.addItem(.separator())
 
-        let backdrop = item("左区顶部黑边统一", #selector(toggleBackdrop))
+        let backdrop = item("纯黑顶部隐藏刘海模式", #selector(toggleBackdrop))
         backdrop.state = controller.state.showsLeftBezelBackdrop ? .on : .off
         menu.addItem(backdrop)
 
@@ -258,6 +311,7 @@ private final class RightBarMenuView: NSView {
     }
 
     @objc private func toggleIsland() { controller?.toggleExpanded() }
+    @objc private func refreshBackdrop() { controller?.refreshBackdropAsync() }
     @objc private func openSettings() { controller?.openSettingsPanel() }
     @objc private func toggleBackdrop() { controller?.toggleLeftBezelBackdrop() }
     @objc private func toggleHUD() { controller?.toggleHUDInterception() }

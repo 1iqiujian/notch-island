@@ -9,9 +9,10 @@ enum NotchWindowLayout {
     /// Level 27: above the right status bar so Compact Activity wings and Expanded Drawer never clip.
     static let islandLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
 
-    static let expandedWidth: CGFloat = 556
+    static let expandedWidth: CGFloat = 468
+    static let settingsExpandedWidth: CGFloat = 520
     static let collapsedTopBuffer: CGFloat = 6
-    static let drawerShadowSlack: CGFloat = 18
+    static let drawerShadowSlack: CGFloat = 24
 
     static func activeScreen() -> NSScreen? {
         if let main = NSScreen.main {

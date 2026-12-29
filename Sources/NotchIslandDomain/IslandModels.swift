@@ -3,7 +3,6 @@ import Foundation
 /// Top-level mutually exclusive visual state of the Notch Island.
 public enum IslandState: Equatable, Sendable {
     case collapsed
-    case compactActivity(CompactActivity)
     case expanded(DrawerTab)
 
     public var isExpanded: Bool {
@@ -14,6 +13,27 @@ public enum IslandState: Equatable, Sendable {
     public var activeTab: DrawerTab? {
         if case .expanded(let tab) = self { return tab }
         return nil
+    }
+}
+
+/// Pure-black liquid bubble that buds off the right edge of the physical notch
+/// when a notification count or status capsule (HUD / task) is active.
+public enum BuddingBubble: Equatable, Sendable {
+    case hud(HUDEvent)
+    case unread(UnreadSummary)
+}
+
+/// Visual contrast tone computed from the sampled right status bar wallpaper backdrop.
+public enum MenuBarBackdropTone: Equatable, Sendable {
+    case lightBackdropDarkInk
+    case darkBackdropLightInk
+
+    public var isDarkBackdrop: Bool {
+        self == .darkBackdropLightInk
+    }
+
+    public static func fromLuminance(_ luminance: Double) -> Self {
+        luminance < 0.56 ? .darkBackdropLightInk : .lightBackdropDarkInk
     }
 }
 

@@ -80,3 +80,15 @@ protocol GlobalShortcutMonitoring: AnyObject {
     func start()
     func stop()
 }
+
+/// Captures an opaque, seamless backdrop matching the native macOS menu bar / wallpaper
+/// for the Rewritten Status Bar (zero native icon ghosting) and computes adaptive light/dark tone.
+struct MenuBarBackdropSnapshot {
+    let image: NSImage?
+    let fallbackColor: NSColor
+    let tone: MenuBarBackdropTone
+}
+
+protocol MenuBarBackdropSampling: AnyObject {
+    func sampleRightBarBackdrop(for geometry: ActiveDisplayGeometry) async -> MenuBarBackdropSnapshot
+}

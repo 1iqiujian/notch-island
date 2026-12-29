@@ -39,6 +39,19 @@ struct NotchDrawerContentView: View {
         }
         .padding(.bottom, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(
+            // Pure #000000 across the top hardware-notch zone transitioning softly into subtle
+            // obsidian elevation below so the expanded drawer never melts into dark-mode windows.
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.0),
+                    .init(color: .clear, location: 0.22),
+                    .init(color: Color.white.opacity(0.032), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
         .preferredColorScheme(.dark)
     }
 
@@ -265,6 +278,34 @@ struct BuddingBubbleContentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            ZStack {
+                if let auraColor = taskAuraColor {
+                    RadialGradient(
+                        colors: [auraColor.opacity(0.22), .clear],
+                        center: UnitPoint(x: 0.18, y: 0.5),
+                        startRadius: 1,
+                        endRadius: 36
+                    )
+                }
+                LinearGradient(
+                    colors: [Color.white.opacity(0.085), .clear],
+                    startPoint: .top,
+                    endPoint: UnitPoint(x: 0.5, y: 0.52)
+                )
+            }
+            .clipShape(Capsule())
+        }
         .preferredColorScheme(.dark)
+    }
+
+    private var taskAuraColor: Color? {
+        guard case .task(let summary) = controller.activeBuddingBubble else { return nil }
+        switch summary.leadTask.status {
+        case .needsAttention: return Color(red: 1.0, green: 0.64, blue: 0.08)
+        case .failed: return Color(red: 1.0, green: 0.29, blue: 0.25)
+        case .completed: return Color(red: 0.19, green: 0.85, blue: 0.36)
+        case .running: return nil
+        }
     }
 }

@@ -16,10 +16,22 @@ final class LiquidNotchCanvasView: NSView {
     private let bubbleHost: NSHostingView<BuddingBubbleContentView>
     private let dragStripView: NotchDragStripView
 
+    private enum BubbleOpticalStyle: Equatable {
+        case neutral
+        case unread
+        case taskAttention
+        case taskFailed
+        case taskCompleted
+    }
+
+    private let islandAmbientGlowLayer = CAShapeLayer()
     private let islandLayer = CAShapeLayer()
-    private let rimLayer = CAShapeLayer()
+    private let rimGradientLayer = CAGradientLayer()
+    private let rimMaskLayer = CAShapeLayer()
+    private let detachedBubbleGlowLayer = CAShapeLayer()
     private let detachedBubbleLayer = CAShapeLayer()
-    private let detachedBubbleRimLayer = CAShapeLayer()
+    private let detachedBubbleRimGradientLayer = CAGradientLayer()
+    private let detachedBubbleRimMaskLayer = CAShapeLayer()
     private let drawerMaskLayer = CAShapeLayer()
     private let externalIndicatorLayer = CALayer()
     private let liquidSolver = LiquidFieldSolver()
@@ -55,6 +67,9 @@ final class LiquidNotchCanvasView: NSView {
     private var expandedHeight: CGFloat = 196
     private var hasActiveBubble = false
     private var activeBubbleIsTask = false
+    private var activeBubbleOpticalStyle: BubbleOpticalStyle = .neutral
+    private var appliedBubbleOpticalStyle: BubbleOpticalStyle?
+    private var appliedRimDragHover: Bool?
     private var targetBubbleWidth: CGFloat = 58
     private var isDragHovering = false
 
@@ -124,6 +139,15 @@ final class LiquidNotchCanvasView: NSView {
     }
 
     private func setupLayers() {
+        // Subtle luminous ambient lift behind the expanded island so obsidian drawers stay cleanly
+        // separated above pure-black/dark-mode apps (completely invisible against light windows).
+        islandAmbientGlowLayer.fillColor = NSColor.black.cgColor
+        islandAmbientGlowLayer.shadowColor = NSColor.white.cgColor
+        islandAmbientGlowLayer.shadowOpacity = 0
+        islandAmbientGlowLayer.shadowRadius = 11
+        islandAmbientGlowLayer.shadowOffset = .zero
+        layer?.addSublayer(islandAmbientGlowLayer)
+
         // Unified obsidian island layer (carries both the notch and the merged liquid droplet
         // as ONE single CGPath while connected — zero seams, zero internal shadow or rim cuts).
         islandLayer.fillColor = NSColor.black.cgColor
@@ -133,6 +157,15 @@ final class LiquidNotchCanvasView: NSView {
         islandLayer.shadowOffset = CGSize(width: 0, height: -6)
         layer?.addSublayer(islandLayer)
 
+        // Subtle semantic/moonlight halo directly behind the detached floating droplet so black
+        // bubbles pop effortlessly off dark IDE/terminal titlebars while staying crisp on white.
+        detachedBubbleGlowLayer.fillColor = NSColor.black.cgColor
+        detachedBubbleGlowLayer.shadowColor = NSColor.white.cgColor
+        detachedBubbleGlowLayer.shadowOpacity = 0
+        detachedBubbleGlowLayer.shadowRadius = 8
+        detachedBubbleGlowLayer.shadowOffset = .zero
+        layer?.addSublayer(detachedBubbleGlowLayer)
+
         // Populated ONLY once the C² SDF saddle physically splits the droplet into a separate loop.
         detachedBubbleLayer.fillColor = NSColor.black.cgColor
         detachedBubbleLayer.shadowColor = NSColor.black.cgColor
@@ -141,22 +174,121 @@ final class LiquidNotchCanvasView: NSView {
         detachedBubbleLayer.shadowOffset = CGSize(width: 0, height: -3)
         layer?.addSublayer(detachedBubbleLayer)
 
-        detachedBubbleRimLayer.fillColor = NSColor.clear.cgColor
-        detachedBubbleRimLayer.strokeColor = NSColor.white.withAlphaComponent(0.13).cgColor
-        detachedBubbleRimLayer.lineWidth = 0.75
-        detachedBubbleRimLayer.opacity = 0
-        layer?.addSublayer(detachedBubbleRimLayer)
+        // Top-lit directional 1.15pt specular glass rim on the detached droplet.
+        // Note: `LiquidNotchCanvasView` has `isFlipped = true`, so its backing layer already sets
+        // `isGeometryFlipped = true` for sublayers; leave `isGeometryFlipped` default on gradient/mask
+        // layers so `(0.5, 0)` maps to TOP and `(0.5, 1)` maps to BOTTOM without double-flipping.
+        detachedBubbleRimMaskLayer.fillColor = nil
+        detachedBubbleRimMaskLayer.strokeColor = NSColor.white.cgColor
+        detachedBubbleRimMaskLayer.lineWidth = 1.15
 
-        rimLayer.fillColor = NSColor.clear.cgColor
-        rimLayer.strokeColor = NSColor.white.withAlphaComponent(0.11).cgColor
-        rimLayer.lineWidth = 0.75
-        rimLayer.opacity = 0
-        layer?.addSublayer(rimLayer)
+        detachedBubbleRimGradientLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
+        detachedBubbleRimGradientLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
+        detachedBubbleRimGradientLayer.locations = [0.0, 0.45, 1.0]
+        detachedBubbleRimGradientLayer.mask = detachedBubbleRimMaskLayer
+        detachedBubbleRimGradientLayer.opacity = 0
+        detachedBubbleRimGradientLayer.isHidden = true
+        layer?.addSublayer(detachedBubbleRimGradientLayer)
+
+        // Vertical gradient glass bezel for the expanded island: 0 alpha at the top hardware bezel
+        // transitioning to a crisp luminous keyline along the lower sides and bottom curve.
+        rimMaskLayer.fillColor = nil
+        rimMaskLayer.strokeColor = NSColor.white.cgColor
+        rimMaskLayer.lineWidth = 1.15
+
+        rimGradientLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
+        rimGradientLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
+        rimGradientLayer.locations = [0.0, 0.14, 0.52, 1.0]
+        rimGradientLayer.mask = rimMaskLayer
+        rimGradientLayer.opacity = 0
+        rimGradientLayer.isHidden = true
+        layer?.addSublayer(rimGradientLayer)
 
         externalIndicatorLayer.backgroundColor = NSColor.white.withAlphaComponent(0.28).cgColor
         externalIndicatorLayer.cornerRadius = 1.5
         externalIndicatorLayer.opacity = 0
         layer?.addSublayer(externalIndicatorLayer)
+    }
+
+    private func applyBubbleOpticalStyleIfNeeded(_ style: BubbleOpticalStyle) {
+        guard appliedBubbleOpticalStyle != style else { return }
+        appliedBubbleOpticalStyle = style
+
+        switch style {
+        case .taskCompleted:
+            detachedBubbleGlowLayer.shadowColor = NSColor(srgbRed: 0.19, green: 0.85, blue: 0.36, alpha: 1).cgColor
+            detachedBubbleGlowLayer.shadowRadius = 9.5
+            detachedBubbleRimGradientLayer.colors = [
+                NSColor(srgbRed: 0.82, green: 1.0, blue: 0.88, alpha: 0.52).cgColor,
+                NSColor(srgbRed: 0.35, green: 0.91, blue: 0.51, alpha: 0.36).cgColor,
+                NSColor(srgbRed: 0.19, green: 0.82, blue: 0.35, alpha: 0.28).cgColor
+            ]
+        case .taskAttention:
+            detachedBubbleGlowLayer.shadowColor = NSColor(srgbRed: 1.0, green: 0.64, blue: 0.08, alpha: 1).cgColor
+            detachedBubbleGlowLayer.shadowRadius = 10.0
+            detachedBubbleRimGradientLayer.colors = [
+                NSColor(srgbRed: 1.0, green: 0.92, blue: 0.78, alpha: 0.56).cgColor,
+                NSColor(srgbRed: 1.0, green: 0.68, blue: 0.18, alpha: 0.40).cgColor,
+                NSColor(srgbRed: 1.0, green: 0.62, blue: 0.04, alpha: 0.30).cgColor
+            ]
+        case .taskFailed:
+            detachedBubbleGlowLayer.shadowColor = NSColor(srgbRed: 1.0, green: 0.29, blue: 0.25, alpha: 1).cgColor
+            detachedBubbleGlowLayer.shadowRadius = 10.0
+            detachedBubbleRimGradientLayer.colors = [
+                NSColor(srgbRed: 1.0, green: 0.84, blue: 0.82, alpha: 0.54).cgColor,
+                NSColor(srgbRed: 1.0, green: 0.38, blue: 0.34, alpha: 0.40).cgColor,
+                NSColor(srgbRed: 1.0, green: 0.27, blue: 0.23, alpha: 0.30).cgColor
+            ]
+        case .unread:
+            detachedBubbleGlowLayer.shadowColor = NSColor.white.cgColor
+            detachedBubbleGlowLayer.shadowRadius = 7.0
+            detachedBubbleRimGradientLayer.colors = [
+                NSColor.white.withAlphaComponent(0.48).cgColor,
+                NSColor.white.withAlphaComponent(0.28).cgColor,
+                NSColor.white.withAlphaComponent(0.18).cgColor
+            ]
+        case .neutral:
+            detachedBubbleGlowLayer.shadowColor = NSColor.white.cgColor
+            detachedBubbleGlowLayer.shadowRadius = 6.5
+            detachedBubbleRimGradientLayer.colors = [
+                NSColor.white.withAlphaComponent(0.46).cgColor,
+                NSColor.white.withAlphaComponent(0.26).cgColor,
+                NSColor.white.withAlphaComponent(0.16).cgColor
+            ]
+        }
+    }
+
+    private func bubbleGlowPeakOpacity(for style: BubbleOpticalStyle) -> Double {
+        switch style {
+        case .taskCompleted: 0.36
+        case .taskAttention: 0.42
+        case .taskFailed: 0.40
+        case .unread: 0.20
+        case .neutral: 0.18
+        }
+    }
+
+    private func applyDrawerRimStyleIfNeeded(dragHovering: Bool) {
+        guard appliedRimDragHover != dragHovering else { return }
+        appliedRimDragHover = dragHovering
+        if dragHovering {
+            rimMaskLayer.lineWidth = 1.6
+            let accent = NSColor.controlAccentColor
+            rimGradientLayer.colors = [
+                accent.withAlphaComponent(0.0).cgColor,
+                accent.withAlphaComponent(0.75).cgColor,
+                accent.withAlphaComponent(0.85).cgColor,
+                accent.withAlphaComponent(0.92).cgColor
+            ]
+        } else {
+            rimMaskLayer.lineWidth = 1.15
+            rimGradientLayer.colors = [
+                NSColor.white.withAlphaComponent(0.0).cgColor,
+                NSColor.white.withAlphaComponent(0.22).cgColor,
+                NSColor.white.withAlphaComponent(0.28).cgColor,
+                NSColor.white.withAlphaComponent(0.35).cgColor
+            ]
+        }
     }
 
     private func setupSubviews() {
@@ -255,13 +387,21 @@ final class LiquidNotchCanvasView: NSView {
             switch bubble {
             case .hud:
                 activeBubbleIsTask = false
+                activeBubbleOpticalStyle = .neutral
                 targetBubbleWidth = 122
             case .task(let summary):
                 activeBubbleIsTask = true
+                switch summary.leadTask.status {
+                case .needsAttention: activeBubbleOpticalStyle = .taskAttention
+                case .failed: activeBubbleOpticalStyle = .taskFailed
+                case .completed: activeBubbleOpticalStyle = .taskCompleted
+                case .running: activeBubbleOpticalStyle = .neutral
+                }
                 let chars = summary.compactText.count
                 targetBubbleWidth = min(132, max(88, CGFloat(chars) * 11 + 36))
             case .unread(let summary):
                 activeBubbleIsTask = false
+                activeBubbleOpticalStyle = .unread
                 let countText = summary.totalBadge.displayText ?? ""
                 targetBubbleWidth = countText.count >= 3 ? 62 : 54
             }
@@ -566,22 +706,55 @@ final class LiquidNotchCanvasView: NSView {
             wasLiquidConnected = isLiquidConnected
 
             if let detachedPath = finalDetachedPath {
+                applyBubbleOpticalStyleIfNeeded(activeBubbleOpticalStyle)
+
                 detachedBubbleLayer.path = detachedPath
                 detachedBubbleLayer.opacity = 1
-                // Fade drop shadow and hairline glass rim in smoothly ONLY AFTER saddle detachment
-                // so zero grey shadow fog or white stroke ever muddies the pure black liquid neck!
+                // Fade drop shadow, semantic ambient glow, and directional glass rim in smoothly
+                // ONLY AFTER saddle detachment so the pure black liquid neck stays spotless.
                 let detachReveal = MotionCurves.smoothstep(edge0: 5.9, edge1: 8.3, x: liveGap) * exposedFactor
+                let rimReveal = MotionCurves.smoothstep(edge0: 6.2, edge1: 8.4, x: liveGap) * exposedFactor
+
                 detachedBubbleLayer.shadowOpacity = Float(0.28 * detachReveal)
                 detachedBubbleLayer.shadowPath = detachReveal > 0.005 ? detachedPath : nil
-                detachedBubbleRimLayer.path = detachedPath
-                detachedBubbleRimLayer.opacity = Float(MotionCurves.smoothstep(edge0: 6.4, edge1: 8.4, x: liveGap) * exposedFactor)
+
+                if detachReveal > 0.005 {
+                    detachedBubbleGlowLayer.path = detachedPath
+                    detachedBubbleGlowLayer.opacity = 1
+                    detachedBubbleGlowLayer.shadowOpacity = Float(bubbleGlowPeakOpacity(for: activeBubbleOpticalStyle) * detachReveal)
+                    detachedBubbleGlowLayer.shadowPath = detachedPath
+                } else {
+                    detachedBubbleGlowLayer.path = nil
+                    detachedBubbleGlowLayer.opacity = 0
+                    detachedBubbleGlowLayer.shadowOpacity = 0
+                    detachedBubbleGlowLayer.shadowPath = nil
+                }
+
+                if rimReveal > 0.005 {
+                    let gradFrame = detachedPath.boundingBoxOfPath.insetBy(dx: -2, dy: -2)
+                    var localTx = CGAffineTransform(translationX: -gradFrame.minX, y: -gradFrame.minY)
+                    detachedBubbleRimGradientLayer.isHidden = false
+                    detachedBubbleRimGradientLayer.frame = gradFrame
+                    detachedBubbleRimMaskLayer.frame = detachedBubbleRimGradientLayer.bounds
+                    detachedBubbleRimMaskLayer.path = detachedPath.copy(using: &localTx)
+                    detachedBubbleRimGradientLayer.opacity = Float(rimReveal)
+                } else {
+                    detachedBubbleRimGradientLayer.isHidden = true
+                    detachedBubbleRimGradientLayer.opacity = 0
+                    detachedBubbleRimMaskLayer.path = nil
+                }
             } else {
+                detachedBubbleGlowLayer.path = nil
+                detachedBubbleGlowLayer.opacity = 0
+                detachedBubbleGlowLayer.shadowOpacity = 0
+                detachedBubbleGlowLayer.shadowPath = nil
                 detachedBubbleLayer.path = nil
                 detachedBubbleLayer.opacity = 0
                 detachedBubbleLayer.shadowOpacity = 0
                 detachedBubbleLayer.shadowPath = nil
-                detachedBubbleRimLayer.path = nil
-                detachedBubbleRimLayer.opacity = 0
+                detachedBubbleRimGradientLayer.isHidden = true
+                detachedBubbleRimGradientLayer.opacity = 0
+                detachedBubbleRimMaskLayer.path = nil
             }
 
             liveBubbleHitRect = (!isExpanded && !isLiquidConnected && liveGap > 0)
@@ -620,34 +793,57 @@ final class LiquidNotchCanvasView: NSView {
             }
         } else {
             wasLiquidConnected = false
+            detachedBubbleGlowLayer.path = nil
+            detachedBubbleGlowLayer.opacity = 0
+            detachedBubbleGlowLayer.shadowOpacity = 0
+            detachedBubbleGlowLayer.shadowPath = nil
             detachedBubbleLayer.path = nil
             detachedBubbleLayer.opacity = 0
             detachedBubbleLayer.shadowOpacity = 0
             detachedBubbleLayer.shadowPath = nil
-            detachedBubbleRimLayer.path = nil
-            detachedBubbleRimLayer.opacity = 0
+            detachedBubbleRimGradientLayer.isHidden = true
+            detachedBubbleRimGradientLayer.opacity = 0
+            detachedBubbleRimMaskLayer.path = nil
             liveBubbleHitRect = .zero
             bubbleHost.isHidden = true
         }
 
         islandLayer.path = finalIslandPath
-        // Delay the large drawer drop shadow slightly past initial merge so it never casts grey haze
-        // around the black liquid neck during coalescence, and pass shadowPath directly to avoid
-        // offscreen CoreAnimation alpha-mask rasterization at 120Hz.
+        // Delay the large drawer drop shadow and subtle ambient lift slightly past initial merge
+        // so the merging liquid neck stays spotless, and pass shadowPath directly for zero offscreen work.
         let drawerShadowFactor = MotionCurves.smoothstep(edge0: 0.08, edge1: 0.55, x: expandProgress)
         islandLayer.shadowOpacity = Float(drawerShadowFactor * 0.44)
         islandLayer.shadowPath = drawerShadowFactor > 0.005 ? finalIslandPath : nil
 
-        rimLayer.path = finalIslandPath
-        if isDragHovering {
-            rimLayer.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
-            rimLayer.lineWidth = 1.5
-            rimLayer.opacity = 1
+        if drawerShadowFactor > 0.005 {
+            islandAmbientGlowLayer.path = finalIslandPath
+            islandAmbientGlowLayer.opacity = 1
+            islandAmbientGlowLayer.shadowOpacity = Float(drawerShadowFactor * 0.12)
+            islandAmbientGlowLayer.shadowPath = finalIslandPath
         } else {
-            rimLayer.strokeColor = NSColor.white.withAlphaComponent(0.11).cgColor
-            rimLayer.lineWidth = 0.75
-            let externalRim: Float = hasPhysicalNotch ? 0 : 0.55
-            rimLayer.opacity = max(externalRim, Float(MotionCurves.smoothstep(edge0: 0.06, edge1: 0.55, x: expandProgress)))
+            islandAmbientGlowLayer.path = nil
+            islandAmbientGlowLayer.opacity = 0
+            islandAmbientGlowLayer.shadowOpacity = 0
+            islandAmbientGlowLayer.shadowPath = nil
+        }
+
+        applyDrawerRimStyleIfNeeded(dragHovering: isDragHovering)
+        let externalRim: Float = hasPhysicalNotch ? 0 : 0.65
+        let drawerRimOpacity: Float = isDragHovering
+            ? 1.0
+            : max(externalRim, Float(MotionCurves.smoothstep(edge0: 0.06, edge1: 0.52, x: expandProgress)))
+        if drawerRimOpacity > 0.005 {
+            let rimFrame = finalIslandPath.boundingBoxOfPath.insetBy(dx: -2, dy: -2)
+            var localTx = CGAffineTransform(translationX: -rimFrame.minX, y: -rimFrame.minY)
+            rimGradientLayer.isHidden = false
+            rimGradientLayer.frame = rimFrame
+            rimMaskLayer.frame = rimGradientLayer.bounds
+            rimMaskLayer.path = finalIslandPath.copy(using: &localTx)
+            rimGradientLayer.opacity = drawerRimOpacity
+        } else {
+            rimGradientLayer.isHidden = true
+            rimGradientLayer.opacity = 0
+            rimMaskLayer.path = nil
         }
 
         // Subtle grabber bar on external non-notched displays while collapsed.

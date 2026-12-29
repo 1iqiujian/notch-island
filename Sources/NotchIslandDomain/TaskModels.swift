@@ -191,19 +191,15 @@ public struct TaskRecord: Identifiable, Equatable, Sendable {
     }
 
     /// True if this record should currently bud a visual capsule next to the physical notch.
-    /// Running tasks stay strictly silent; `needs_attention` and `failed` stay until clicked/dismissed;
-    /// `completed` dwells briefly (`completedDwell` seconds) then retracts cleanly.
-    public func isActionableForBubble(at now: Date, completedDwell: TimeInterval = 6.0) -> Bool {
+    /// Running tasks stay strictly silent; `needs_attention`, `failed`, and `completed` all persist
+    /// until clicked, dismissed directly, or superseded by a new `.running` turn.
+    public func isActionableForBubble(at now: Date = Date(), completedDwell: TimeInterval = .infinity) -> Bool {
         guard !isBubbleDismissed else { return false }
         switch status {
         case .running:
             return false
-        case .needsAttention, .failed:
+        case .needsAttention, .failed, .completed:
             return true
-        case .completed:
-            let anchor = finishedAt ?? updatedAt
-            let elapsed = now.timeIntervalSince(anchor)
-            return elapsed >= -5 && elapsed < completedDwell
         }
     }
 }
@@ -429,17 +425,12 @@ public struct TaskStoreState: Equatable, Sendable {
         )
     }
 
-    /// Returns the earliest timestamp when a currently visible `.completed` bubble should auto-retract.
+    /// Completed task bubbles persist until clicked or explicitly dismissed (no automatic timeout).
     public func nextBubbleExpirationDate(
         after now: Date = Date(),
-        completedDwell: TimeInterval = defaultCompletedBubbleDwell
+        completedDwell: TimeInterval = .infinity
     ) -> Date? {
-        let expirations = tasks.compactMap { task -> Date? in
-            guard task.status == .completed, !task.isBubbleDismissed else { return nil }
-            let expireAt = (task.finishedAt ?? task.updatedAt).addingTimeInterval(completedDwell)
-            return expireAt > now ? expireAt : nil
-        }
-        return expirations.min()
+        nil
     }
 
     private static func sorted(_ items: [TaskRecord]) -> [TaskRecord] {

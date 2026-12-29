@@ -46,6 +46,7 @@ final class LiquidNotchCanvasView: NSView {
     private var expandedWidth: CGFloat = NotchWindowLayout.expandedWidth
     private var expandedHeight: CGFloat = 196
     private var hasActiveBubble = false
+    private var activeBubbleIsTask = false
     private var targetBubbleWidth: CGFloat = 58
     private var isDragHovering = false
 
@@ -66,6 +67,7 @@ final class LiquidNotchCanvasView: NSView {
     private var isHoveringNotch = false
     private var isPressingNotch = false
     private var isHoveringBubble = false
+    private var isHoveringBubbleClose = false
     private var isPressingBubble = false
     private var pointerOffsetNormalizedX: Double = 0
     private var pointerDepthNormalizedY: Double = 0
@@ -201,16 +203,25 @@ final class LiquidNotchCanvasView: NSView {
             hasActiveBubble = true
             switch bubble {
             case .hud:
+                activeBubbleIsTask = false
                 targetBubbleWidth = 122
             case .task(let summary):
+                activeBubbleIsTask = true
                 let chars = summary.compactText.count
                 targetBubbleWidth = min(132, max(88, CGFloat(chars) * 11 + 36))
             case .unread(let summary):
+                activeBubbleIsTask = false
                 let countText = summary.totalBadge.displayText ?? ""
                 targetBubbleWidth = countText.count >= 3 ? 62 : 54
             }
         } else {
             hasActiveBubble = false
+            activeBubbleIsTask = false
+            if isHoveringBubble || isHoveringBubbleClose {
+                isHoveringBubble = false
+                isHoveringBubbleClose = false
+                controller?.setTaskBubbleHover(hovered: false, closeHovered: false)
+            }
         }
 
         if !hasInitializedGeometry || geometryChanged {
@@ -265,8 +276,9 @@ final class LiquidNotchCanvasView: NSView {
                 : 0
 
             bubbleAppearSpring.target = hasActiveBubble ? 1.0 : 0.0
-            bubbleWidthSpring.target = Double(targetBubbleWidth)
-            let bubbleScale: Double = isPressingBubble ? 0.94 : (isHoveringBubble ? 1.07 : 1.0)
+            let hoverCloseExtra: Double = (activeBubbleIsTask && isHoveringBubble) ? 22.0 : 0.0
+            bubbleWidthSpring.target = Double(targetBubbleWidth) + hoverCloseExtra
+            let bubbleScale: Double = isPressingBubble ? 0.94 : (isHoveringBubble ? 1.04 : 1.0)
             bubbleHoverSpring.target = hasActiveBubble ? bubbleScale : 1.0
         }
     }
@@ -624,7 +636,12 @@ final class LiquidNotchCanvasView: NSView {
         guard !bounds.isEmpty else { return }
         var trackRect = liveNotchHitRect
         if !liveBubbleHitRect.isEmpty {
-            trackRect = trackRect.union(liveBubbleHitRect)
+            var bubbleTrack = liveBubbleHitRect
+            if activeBubbleIsTask {
+                // Cushion trailing edge so widening to reveal the hover × never triggers a premature mouseExited.
+                bubbleTrack.size.width += 24
+            }
+            trackRect = trackRect.union(bubbleTrack)
         }
         guard !trackRect.isEmpty else { return }
         let area = NSTrackingArea(
@@ -645,26 +662,45 @@ final class LiquidNotchCanvasView: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
-        let changed = isHoveringNotch || isHoveringBubble || isPressingNotch || isPressingBubble
+        let changed = isHoveringNotch || isHoveringBubble || isHoveringBubbleClose || isPressingNotch || isPressingBubble
         isHoveringNotch = false
         isHoveringBubble = false
+        isHoveringBubbleClose = false
         isPressingNotch = false
         isPressingBubble = false
         pointerOffsetNormalizedX = 0
         pointerDepthNormalizedY = 0
+        controller?.setTaskBubbleHover(hovered: false, closeHovered: false)
         if changed {
             updateSpringTargets()
             wakeAnimation()
         }
     }
 
+    private func isPointInTaskBubbleCloseZone(_ local: CGPoint) -> Bool {
+        guard activeBubbleIsTask, !liveBubbleHitRect.isEmpty else { return false }
+        let closeRect = CGRect(
+            x: liveBubbleHitRect.maxX - 28,
+            y: liveBubbleHitRect.minY,
+            width: 30,
+            height: liveBubbleHitRect.height
+        )
+        return closeRect.contains(local)
+    }
+
     private func updateHoverPointer(_ event: NSEvent) {
         let local = convert(event.locationInWindow, from: nil)
         let inBubble = !liveBubbleHitRect.isEmpty && liveBubbleHitRect.contains(local)
+        let inBubbleClose = inBubble && isPointInTaskBubbleCloseZone(local)
         let inNotch = !isExpanded && liveNotchHitRect.contains(local)
 
+        let hoverChanged = (inBubble != isHoveringBubble) || (inBubbleClose != isHoveringBubbleClose)
         isHoveringBubble = inBubble
+        isHoveringBubbleClose = inBubbleClose
         isHoveringNotch = inNotch
+        if hoverChanged {
+            controller?.setTaskBubbleHover(hovered: activeBubbleIsTask && inBubble, closeHovered: activeBubbleIsTask && inBubbleClose)
+        }
 
         if inNotch {
             let anchorCenterX = notchCenterInCanvasX > 0 ? notchCenterInCanvasX : bounds.midX
@@ -715,7 +751,11 @@ final class LiquidNotchCanvasView: NSView {
             updateSpringTargets()
             wakeAnimation()
             if !liveBubbleHitRect.isEmpty && liveBubbleHitRect.contains(local) {
-                controller?.handleBuddingBubbleClicked(anchorView: bubbleHost, rightClick: false)
+                if isHoveringBubble && isPointInTaskBubbleCloseZone(local) {
+                    controller?.dismissActiveTaskBubble()
+                } else {
+                    controller?.handleBuddingBubbleClicked(anchorView: bubbleHost, rightClick: false)
+                }
             }
             return
         }

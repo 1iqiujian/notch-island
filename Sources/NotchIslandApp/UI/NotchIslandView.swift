@@ -218,8 +218,22 @@ struct BuddingBubbleContentView: View {
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.94))
                         .lineLimit(1)
+
+                    if controller.isHoveringTaskBubble {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(controller.isHoveringTaskBubbleClose ? Color.white : Color.white.opacity(0.75))
+                            .frame(width: 15, height: 15)
+                            .background(
+                                Color.white.opacity(controller.isHoveringTaskBubbleClose ? 0.32 : 0.14),
+                                in: .circle
+                            )
+                            .transition(.scale(scale: 0.7).combined(with: .opacity))
+                    }
                 }
-                .padding(.horizontal, 9)
+                .padding(.leading, 9)
+                .padding(.trailing, controller.isHoveringTaskBubble ? 6 : 9)
+                .animation(.spring(response: 0.22, dampingFraction: 0.8), value: controller.isHoveringTaskBubble)
 
             case .unread(let summary):
                 HStack(spacing: 5) {

@@ -218,11 +218,12 @@ struct NotchIslandSpecsRunner {
         check("Dismissing attention reveals the failed task and keeps the record", taskStore.activeBubbleSummary(at: bubbleTime)?
             .leadTask.id == "failed" && taskStore.tasks.contains { $0.id == "attention" })
         taskStore.dismissBubble(for: "failed")
-        check("Completing a task shows a bubble until its six-second deadline",
-              taskStore.activeBubbleSummary(at: taskTime.addingTimeInterval(7.99))?.leadTask.id == "done"
-              && taskStore.nextBubbleExpirationDate(after: bubbleTime) == taskTime.addingTimeInterval(8))
-        check("An expired completion bubble leaves the completed record in the list",
-              taskStore.activeBubbleSummary(at: taskTime.addingTimeInterval(8)) == nil
+        check("Completing a task keeps its bubble persistent until dismissed",
+              taskStore.activeBubbleSummary(at: taskTime.addingTimeInterval(120))?.leadTask.id == "done"
+              && taskStore.nextBubbleExpirationDate(after: bubbleTime) == nil)
+        taskStore.dismissBubble(for: "done")
+        check("Dismissing a completed bubble hides it while keeping the record in the list",
+              taskStore.activeBubbleSummary(at: taskTime.addingTimeInterval(121)) == nil
               && taskStore.tasks.contains { $0.id == "done" && $0.status == .completed })
 
         applyTask("done", .running, at: 9)

@@ -31,6 +31,8 @@ final class NotchIslandController {
     private(set) var hookInstallStatus: [TaskSource: Bool] = [:]
     private(set) var hookActionFeedback: String?
     private(set) var didCopyTerminalSnippet = false
+    private(set) var isHoveringTaskBubble = false
+    private(set) var isHoveringTaskBubbleClose = false
     private(set) var taskNow = Date()
 
     // MARK: - Derived Properties
@@ -708,7 +710,9 @@ final class NotchIslandController {
                 expand(to: .tray)
             }
         case .task(let summary):
-            if rightClick || summary.totalActionableCount > 1 {
+            if rightClick, let anchorView, anchorView.window != nil {
+                showTaskBubbleMenu(summary, anchoredTo: anchorView)
+            } else if summary.totalActionableCount > 1 {
                 taskStore.dismissAllBubbles()
                 expand(to: .tasks)
             } else {
@@ -1463,6 +1467,43 @@ final class NotchIslandController {
         }
     }
 
+    func setTaskBubbleHover(hovered: Bool, closeHovered: Bool) {
+        if isHoveringTaskBubble != hovered {
+            isHoveringTaskBubble = hovered
+        }
+        if isHoveringTaskBubbleClose != closeHovered {
+            isHoveringTaskBubbleClose = closeHovered
+        }
+    }
+
+    func dismissActiveTaskBubble() {
+        guard let summary = activeTaskBubble else { return }
+        taskStore.dismissBubble(for: summary.leadTask.id)
+        if activeTaskBubble == nil {
+            isHoveringTaskBubble = false
+            isHoveringTaskBubbleClose = false
+        }
+        syncWindows()
+    }
+
+    func dismissAllTaskBubbles() {
+        taskStore.dismissAllBubbles()
+        isHoveringTaskBubble = false
+        isHoveringTaskBubbleClose = false
+        syncWindows()
+    }
+
+    private func showTaskBubbleMenu(_ summary: TaskBubbleSummary, anchoredTo anchor: NSView) {
+        let target = TaskBubbleMenuTarget(controller: self, summary: summary)
+        let menu = target.makeMenu()
+        let y = anchor.isFlipped ? anchor.bounds.maxY + 4 : anchor.bounds.minY - 4
+        mirroredMenu = menu
+        withExtendedLifetime(target) {
+            _ = menu.popUp(positioning: nil, at: NSPoint(x: 0, y: y), in: anchor)
+        }
+        mirroredMenu = nil
+    }
+
     func removeTask(id: String) {
         taskStore.removeTask(id: id)
         scheduleTaskBubbleExpirationIfNeeded()
@@ -1603,6 +1644,44 @@ private final class SeparatorContextMenuTarget: NSObject {
     @objc private func toggleScreenshots() { controller?.toggleAutoCaptureScreenshots() }
     @objc private func toggleLogin() { controller?.toggleLaunchAtLogin() }
     @objc private func quit() { controller?.quitApp() }
+}
+
+// MARK: - Task Bubble Quick Context Menu
+
+private final class TaskBubbleMenuTarget: NSObject {
+    private weak var controller: NotchIslandController?
+    private let summary: TaskBubbleSummary
+
+    init(controller: NotchIslandController, summary: TaskBubbleSummary) {
+        self.controller = controller
+        self.summary = summary
+    }
+
+    func makeMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(item("消掉此提醒", #selector(dismissCurrent)))
+        if summary.totalActionableCount > 1 {
+            menu.addItem(item("消掉全部任务提醒（\(summary.totalActionableCount)）", #selector(dismissAll)))
+        }
+        menu.addItem(.separator())
+        menu.addItem(item("跳转到 \(summary.leadTask.source.displayName)", #selector(openLead)))
+        menu.addItem(item("展开任务列表", #selector(openTasksTab)))
+        return menu
+    }
+
+    private func item(_ title: String, _ action: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        return item
+    }
+
+    @objc private func dismissCurrent() { controller?.dismissActiveTaskBubble() }
+    @objc private func dismissAll() { controller?.dismissAllTaskBubbles() }
+    @objc private func openLead() { controller?.openTaskOrigin(summary.leadTask) }
+    @objc private func openTasksTab() {
+        controller?.dismissAllTaskBubbles()
+        controller?.expand(to: .tasks)
+    }
 }
 
 // MARK: - Unread Bubble Compact Menu Delegate

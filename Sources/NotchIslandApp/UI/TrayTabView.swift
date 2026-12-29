@@ -214,7 +214,7 @@ struct StatusItemFlowLayout: Layout {
     }
 }
 
-// MARK: - Unified Status Slot Cell (Icon, Badge Capsule, or Tight Live Strip)
+// MARK: - Unified Status Slot Cell (Pure Status Bar Icons & Optional Short AX Text)
 
 private struct UnifiedStatusSlotCell: View {
     let entry: StatusEntry
@@ -222,24 +222,11 @@ private struct UnifiedStatusSlotCell: View {
     @State private var isHovered = false
 
     var body: some View {
-        let isLive = controller.state.isLiveStrip(entry)
-        let liveImage = isLive ? controller.liveStripImages[entry.id] : nil
         let badge = controller.notificationBadge(for: entry)
-        let isPinnedRight = controller.state.isPinnedToRightBar(entry.id)
 
         AnchoredStatusEntryButton(entry: entry, controller: controller) {
             ZStack {
-                if let liveImage {
-                    let renderHeight: CGFloat = 26
-                    let aspect = liveImage.size.height > 0 ? (liveImage.size.width / liveImage.size.height) : 4
-                    let renderWidth = min(max(36, (renderHeight * aspect).rounded()), 240)
-                    Image(nsImage: liveImage)
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFit()
-                        .frame(width: renderWidth, height: renderHeight)
-                        .padding(.horizontal, 8)
-                } else {
+                HStack(spacing: 4) {
                     Image(nsImage: controller.icon(for: entry))
                         .resizable()
                         .interpolation(.high)
@@ -247,8 +234,16 @@ private struct UnifiedStatusSlotCell: View {
                         .frame(width: 24, height: 24)
                         .scaleEffect(isHovered ? 1.09 : 1.0)
                         .animation(.spring(response: 0.22, dampingFraction: 0.65), value: isHovered)
-                        .frame(width: TrayTabView.slotHeight)
+
+                    if let text = entry.badgeText, !text.isEmpty {
+                        Text(text)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.86))
+                            .lineLimit(1)
+                    }
                 }
+                .padding(.horizontal, entry.badgeText == nil ? 0 : 7)
+                .frame(minWidth: TrayTabView.slotHeight)
 
                 if let text = badge.displayText {
                     Text(text.isEmpty ? " " : text)
@@ -262,17 +257,9 @@ private struct UnifiedStatusSlotCell: View {
                         .padding(.top, 1)
                         .padding(.trailing, 1)
                 }
-
-                if isPinnedRight {
-                    Circle()
-                        .fill(Color.accentColor)
-                        .frame(width: 4, height: 4)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                        .padding(.bottom, 1.5)
-                }
             }
             .frame(height: TrayTabView.slotHeight)
-            .background(slotBackground(isLive: liveImage != nil), in: .rect(cornerRadius: 9))
+            .background(isHovered ? Color.white.opacity(0.14) : Color.clear, in: .rect(cornerRadius: 9))
             .contentShape(.rect(cornerRadius: 9))
         }
         .onHover { isHovered = $0 }
@@ -281,11 +268,6 @@ private struct UnifiedStatusSlotCell: View {
             return IslandGridReorderDropDelegate.provider(for: entry.id)
         }
         .onDrop(of: [.plainText], delegate: IslandGridReorderDropDelegate(destination: entry.id, controller: controller))
-    }
-
-    private func slotBackground(isLive: Bool) -> Color {
-        if isHovered { return Color.white.opacity(0.14) }
-        return isLive ? Color.white.opacity(0.065) : Color.clear
     }
 }
 
@@ -434,7 +416,10 @@ private final class StatusEntryMenuTarget: NSView {
             isPinned ? "取消钉选到右栏" : "钉选到右栏（最多 \(NotchIslandState.maxPinnedRightBarItems) 项）",
             #selector(togglePinnedRightBar)
         ))
-        menu.addItem(command(controller.state.isLiveStrip(entry) ? "恢复普通图标" : "设为实时状态条", #selector(toggleLiveStrip)))
+        menu.addItem(command(
+            controller.state.isLiveStrip(entry) ? "取消右栏原生透视条（恢复普通图标）" : "设为右栏原生透视条（零录屏）",
+            #selector(toggleLiveStrip)
+        ))
         let isMuted = controller.state.isBadgeMuted(entry.id)
         menu.addItem(command(isMuted ? "恢复此应用红点通知" : "忽略此应用红点通知", #selector(toggleBadgeMuted)))
         menu.addItem(command("隐藏此图标", #selector(hideEntry)))

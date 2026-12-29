@@ -35,116 +35,106 @@ struct RightStatusBarView: View {
 
     var body: some View {
         ZStack {
-            backdropLayer
+            Color.clear
             RightBarContextMenuBridge(controller: controller)
 
-            HStack(spacing: 3) {
+            HStack(spacing: 0) {
                 Spacer(minLength: 6)
 
-                // Up to 4 user-pinned third-party FloatBar entries (auto-trimmed Live Strip or compact icon).
-                if !controller.pinnedRightBarEntries.isEmpty {
-                    HStack(spacing: 4) {
-                        ForEach(controller.pinnedRightBarEntries) { entry in
-                            PinnedRightBarItemView(entry: entry, controller: controller, hoverFill: hoverFill)
+                HStack(spacing: 3) {
+                    // Render pinned right-bar items that are NOT already exposed via a live native cutout.
+                    let renderedPins = controller.renderedRightBarPinnedEntries
+                    if !renderedPins.isEmpty {
+                        HStack(spacing: 4) {
+                            ForEach(renderedPins) { entry in
+                                PinnedRightBarIconView(entry: entry, controller: controller, hoverFill: hoverFill)
+                            }
                         }
+
+                        Rectangle()
+                            .fill(dividerColor)
+                            .frame(width: 1, height: 12)
+                            .padding(.horizontal, 4)
                     }
 
-                    Rectangle()
-                        .fill(dividerColor)
-                        .frame(width: 1, height: 12)
-                        .padding(.horizontal, 4)
-                }
-
-                // Compact rewritten system widgets matching native macOS left-bar ink & optical weight.
-                RightBarSystemPill(hoverFill: hoverFill, help: "切换输入法（⌥点击打开键盘设置）") { option in
-                    controller.handleSystemWidgetClick(.inputSource, optionPressed: option)
-                } content: {
-                    Text(controller.systemStatus.inputSourceLabel)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(primaryInk)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(pillFill, in: .rect(cornerRadius: 4.5))
-                }
-
-                RightBarSystemPill(hoverFill: hoverFill, help: "Wi-Fi（点击打开系统面板，⌥点击打开网络设置）") { option in
-                    controller.handleSystemWidgetClick(.wifi, optionPressed: option)
-                } content: {
-                    Image(
-                        systemName: wifiSymbol,
-                        variableValue: controller.systemStatus.isWiFiConnected
-                            ? Double(controller.systemStatus.wifiSignalBars) / 3.0
-                            : nil
-                    )
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(
-                        controller.systemStatus.isWiFiPoweredOn && controller.systemStatus.isWiFiConnected
-                            ? primaryInk
-                            : mutedInk
-                    )
-                    .shadow(color: inkShadow, radius: 0.8, y: 0.5)
-                }
-
-                if let pct = controller.systemStatus.batteryPercentage {
-                    RightBarSystemPill(hoverFill: hoverFill, help: "电池 \(pct)%（点击打开系统面板，⌥点击打开电池设置）") { option in
-                        controller.handleSystemWidgetClick(.battery, optionPressed: option)
+                    // Compact rewritten system widgets matching native macOS left-bar ink & optical weight.
+                    RightBarSystemPill(hoverFill: hoverFill, help: "切换输入法（⌥点击打开键盘设置）") { option in
+                        controller.handleSystemWidgetClick(.inputSource, optionPressed: option)
                     } content: {
-                        HStack(spacing: 3.5) {
-                            Text("\(pct)%")
-                                .font(.system(size: 12, weight: .medium))
-                                .monospacedDigit()
-                                .foregroundStyle(primaryInk)
-                                .shadow(color: inkShadow, radius: 0.8, y: 0.5)
-                            Image(systemName: batterySymbol(percentage: pct))
-                                .font(.system(size: 13.5, weight: .regular))
-                                .foregroundStyle(batteryTint(percentage: pct))
-                                .shadow(color: inkShadow, radius: 0.8, y: 0.5)
+                        Text(controller.systemStatus.inputSourceLabel)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(primaryInk)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(pillFill, in: .rect(cornerRadius: 4.5))
+                    }
+
+                    RightBarSystemPill(hoverFill: hoverFill, help: "Wi-Fi（点击打开系统面板，⌥点击打开网络设置）") { option in
+                        controller.handleSystemWidgetClick(.wifi, optionPressed: option)
+                    } content: {
+                        Image(
+                            systemName: wifiSymbol,
+                            variableValue: controller.systemStatus.isWiFiConnected
+                                ? Double(controller.systemStatus.wifiSignalBars) / 3.0
+                                : nil
+                        )
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(
+                            controller.systemStatus.isWiFiPoweredOn && controller.systemStatus.isWiFiConnected
+                                ? primaryInk
+                                : mutedInk
+                        )
+                        .shadow(color: inkShadow, radius: 0.8, y: 0.5)
+                    }
+
+                    if let pct = controller.systemStatus.batteryPercentage {
+                        RightBarSystemPill(hoverFill: hoverFill, help: "电池 \(pct)%（点击打开系统面板，⌥点击打开电池设置）") { option in
+                            controller.handleSystemWidgetClick(.battery, optionPressed: option)
+                        } content: {
+                            HStack(spacing: 3.5) {
+                                Text("\(pct)%")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(primaryInk)
+                                    .shadow(color: inkShadow, radius: 0.8, y: 0.5)
+                                Image(systemName: batterySymbol(percentage: pct))
+                                    .font(.system(size: 13.5, weight: .regular))
+                                    .foregroundStyle(batteryTint(percentage: pct))
+                                    .shadow(color: inkShadow, radius: 0.8, y: 0.5)
+                            }
                         }
                     }
-                }
 
-                RightBarSystemPill(hoverFill: hoverFill, help: "控制中心（点击打开原生控制中心）") { option in
-                    controller.handleSystemWidgetClick(.controlCenter, optionPressed: option)
-                } content: {
-                    Image(systemName: "switch.2")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(primaryInk)
-                        .shadow(color: inkShadow, radius: 0.8, y: 0.5)
-                }
+                    RightBarSystemPill(hoverFill: hoverFill, help: "控制中心（点击打开原生控制中心）") { option in
+                        controller.handleSystemWidgetClick(.controlCenter, optionPressed: option)
+                    } content: {
+                        Image(systemName: "switch.2")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(primaryInk)
+                            .shadow(color: inkShadow, radius: 0.8, y: 0.5)
+                    }
 
-                RightBarSystemPill(hoverFill: hoverFill, help: "时钟与通知中心（点击打开通知中心）") { option in
-                    controller.handleSystemWidgetClick(.clock, optionPressed: option)
-                } content: {
-                    Text(controller.systemStatus.clockText)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(primaryInk)
-                        .shadow(color: inkShadow, radius: 0.8, y: 0.5)
-                        .lineLimit(1)
+                    RightBarSystemPill(hoverFill: hoverFill, help: "时钟与通知中心（点击打开通知中心）") { option in
+                        controller.handleSystemWidgetClick(.clock, optionPressed: option)
+                    } content: {
+                        Text(controller.systemStatus.clockText)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(primaryInk)
+                            .shadow(color: inkShadow, radius: 0.8, y: 0.5)
+                            .lineLimit(1)
+                    }
+                }
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { width in
+                    controller.updateRightBarClusterWidth(width + 18)
                 }
             }
             .padding(.leading, 10)
-            // Shift the right cluster cleanly left by 28pt so macOS 26's system purple Screen Recording dot
-            // has dedicated space at the far-right corner and never overlaps the clock minutes.
-            .padding(.trailing, 28)
+            .padding(.trailing, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    @ViewBuilder
-    private var backdropLayer: some View {
-        if controller.state.showsLeftBezelBackdrop {
-            Color.black
-        } else if let backdrop = controller.rightBarBackdropImage {
-            Image(nsImage: backdrop)
-                .resizable()
-                .interpolation(.high)
-                .scaledToFill()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-        } else {
-            Color(nsColor: controller.rightBarFallbackColor)
-        }
     }
 
     private var wifiSymbol: String {
@@ -202,46 +192,29 @@ private struct RightBarSystemPill<Content: View>: View {
     }
 }
 
-private struct PinnedRightBarItemView: View {
+private struct PinnedRightBarIconView: View {
     let entry: StatusEntry
     let controller: NotchIslandController
     let hoverFill: Color
     @State private var isHovered = false
 
     var body: some View {
-        let isLive = controller.state.isLiveStrip(entry)
-        let liveImage = isLive ? controller.liveStripImages[entry.id] : nil
         let badge = controller.notificationBadge(for: entry)
-
         AnchoredStatusEntryButton(entry: entry, controller: controller) {
-            Group {
-                if let liveImage {
-                    let renderHeight: CGFloat = 25
-                    let aspect = liveImage.size.height > 0 ? (liveImage.size.width / liveImage.size.height) : 4
-                    let renderWidth = min(max(24, (renderHeight * aspect).rounded()), 210)
-                    Image(nsImage: liveImage)
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFit()
-                        .frame(width: renderWidth, height: renderHeight)
-                        .padding(.horizontal, 3)
-                } else {
-                    ZStack(alignment: .topTrailing) {
-                        Image(nsImage: controller.icon(for: entry))
-                            .resizable()
-                            .interpolation(.high)
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: 18, height: 18)
-                        if badge != .none {
-                            Circle()
-                                .fill(Color(red: 0.96, green: 0.24, blue: 0.21))
-                                .frame(width: 6.5, height: 6.5)
-                                .offset(x: 2, y: -1)
-                        }
-                    }
-                    .padding(.horizontal, 5)
+            ZStack(alignment: .topTrailing) {
+                Image(nsImage: controller.icon(for: entry))
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 18, height: 18)
+                if badge != .none {
+                    Circle()
+                        .fill(Color(red: 0.96, green: 0.24, blue: 0.21))
+                        .frame(width: 6.5, height: 6.5)
+                        .offset(x: 2, y: -1)
                 }
             }
+            .padding(.horizontal, 5)
             .frame(height: 22)
             .background(isHovered ? hoverFill : Color.clear, in: .rect(cornerRadius: 6))
             .contentShape(.rect(cornerRadius: 6))

@@ -12,7 +12,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let controller = NotchIslandController(
         statusService: AccessibilityStatusService(),
         persistence: StatePersistence(),
-        captureService: LiveStripCaptureService(),
         badgeService: NotificationBadgeService(),
         systemStatusService: SystemStatusMonitorService(),
         hudService: SystemHUDService(),

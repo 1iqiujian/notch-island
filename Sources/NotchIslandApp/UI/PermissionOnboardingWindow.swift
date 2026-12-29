@@ -2,12 +2,12 @@ import AppKit
 import CoreGraphics
 import SwiftUI
 
-/// Standalone floating Permission Onboarding window shown automatically at launch whenever
-/// Accessibility or Screen Recording permission is missing. When the user clicks to open a System
-/// Settings privacy pane, the window smoothly docks right beneath the System Settings window so the
-/// draggable `NotchIsland.app` chip sits directly under the permission list for effortless drag-in.
+/// Standalone floating Permission Onboarding window shown automatically at launch only when
+/// Accessibility permission is missing (zero Screen Recording permission needed!).
+/// Clicking「前往设置」opens Accessibility settings and smoothly docks this window directly
+/// beneath the System Settings window so the user can drag `NotchIsland.app` straight up into the list.
 final class PermissionOnboardingWindow: NSPanel {
-    private static let panelSize = CGSize(width: 404, height: 296)
+    private static let panelSize = CGSize(width: 400, height: 228)
     private weak var controller: NotchIslandController?
     private var dockTask: Task<Void, Never>?
 
@@ -28,7 +28,7 @@ final class PermissionOnboardingWindow: NSPanel {
         isReleasedWhenClosed = false
         backgroundColor = NSColor(white: 0.08, alpha: 0.98)
         collectionBehavior = [.moveToActiveSpace, .ignoresCycle]
-        title = "刘海灵动岛 · 权限配置"
+        title = "刘海灵动岛 · 辅助功能权限"
 
         let hosting = NSHostingView(rootView: PermissionOnboardingView(controller: controller, window: self))
         hosting.sizingOptions = []
@@ -63,15 +63,12 @@ final class PermissionOnboardingWindow: NSPanel {
         dismissWindow()
     }
 
-    /// Opens the requested System Settings privacy pane and automatically docks this window
-    /// right beneath the System Settings window so `NotchIsland.app` can be dragged straight up into it.
     func openSettingsAndAutoDock(urlString: String) {
         if let url = URL(string: urlString) {
             NSWorkspace.shared.open(url)
         }
         dockTask?.cancel()
         dockTask = Task { [weak self] in
-            // Poll briefly while System Settings launches / animates to the privacy pane.
             for delayMs in [380, 450, 650] {
                 do {
                     try await Task.sleep(for: .milliseconds(delayMs))
@@ -96,12 +93,10 @@ final class PermissionOnboardingWindow: NSPanel {
         let size = frame.size
         let gap: CGFloat = 10
 
-        // Preferred position: centered directly beneath the System Settings window (right under the permission list).
         var targetX = settingsRect.midX - size.width * 0.5
         var targetY = settingsRect.minY - gap - size.height
 
         if targetY < visible.minY + 8 {
-            // If System Settings reaches the bottom edge, dock neatly to its right (or left) aligned near the bottom list.
             if settingsRect.maxX + gap + size.width <= visible.maxX - 8 {
                 targetX = settingsRect.maxX + gap
                 targetY = max(visible.minY + 12, settingsRect.minY)
@@ -109,7 +104,6 @@ final class PermissionOnboardingWindow: NSPanel {
                 targetX = settingsRect.minX - gap - size.width
                 targetY = max(visible.minY + 12, settingsRect.minY)
             } else {
-                // Keep comfortably anchored at the bottom-center of the System Settings window.
                 targetX = min(max(visible.minX + 12, targetX), visible.maxX - size.width - 12)
                 targetY = visible.minY + 16
             }
@@ -169,43 +163,58 @@ private struct PermissionOnboardingView: View {
                     .aspectRatio(contentMode: .fit)
                     .frame(width: 34, height: 34)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("配置系统权限")
+                    Text("授予辅助功能权限")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
-                    Text("点右侧「前往设置」后本窗口会自动停靠到设置下方，直接拖入即可")
+                    Text("只需这一项权限（无需屏幕录制、绝不亮录屏紫灯）")
                         .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.58))
-                        .lineLimit(2)
+                        .foregroundStyle(.white.opacity(0.6))
+                        .lineLimit(1)
                 }
             }
             .padding(.top, 6)
 
-            VStack(spacing: 8) {
-                permissionCardRow(
-                    title: "辅助功能",
-                    badge: "必需",
-                    detail: "发现状态栏图标、原地镜像菜单、系统 HUD 接管",
-                    granted: controller.isAccessibilityTrusted
-                ) {
-                    window?.openSettingsAndAutoDock(
-                        urlString: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-                    )
+            HStack(spacing: 9) {
+                Image(systemName: controller.isAccessibilityTrusted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(controller.isAccessibilityTrusted ? Color(red: 0.25, green: 0.88, blue: 0.48) : .orange)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("辅助功能")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.94))
+                    Text("读取状态栏图标、原生透视实时条与音量/亮度 HUD")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .lineLimit(1)
                 }
 
-                permissionCardRow(
-                    title: "屏幕录制与系统音频录制",
-                    badge: "推荐",
-                    detail: "显示 Stats 实时监控条与像素级壁纸背景融合",
-                    granted: controller.hasScreenCapturePermission
-                ) {
-                    window?.openSettingsAndAutoDock(
-                        urlString: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-                    )
+                Spacer(minLength: 0)
+
+                if controller.isAccessibilityTrusted {
+                    Text("已授权")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.25, green: 0.88, blue: 0.48))
+                } else {
+                    Button("前往设置") {
+                        window?.openSettingsAndAutoDock(
+                            urlString: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4.5)
+                    .background(Color.accentColor.opacity(0.75), in: .capsule)
                 }
             }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .background(Color.white.opacity(0.07), in: .rect(cornerRadius: 11))
 
             DraggableAppChip(
-                subtitle: "按住向上拖入系统设置列表中松手即可添加（单击定位访达）",
+                subtitle: "点「前往设置」后窗口会自动停靠到下方，按住往上拖入列表松手即可",
                 compact: false,
                 onRevealInFinder: { controller.revealAppInFinder() }
             )
@@ -222,20 +231,9 @@ private struct PermissionOnboardingView: View {
                 .padding(.vertical, 6)
                 .background(Color.white.opacity(0.11), in: .capsule)
 
-                Button("重启生效") {
-                    controller.relaunchApp()
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.accentColor.opacity(0.65), in: .capsule)
-                .help("勾选「屏幕录制」后需要重启一次刘海灵动岛才会生效")
-
                 Spacer(minLength: 0)
 
-                Button(controller.isAccessibilityTrusted && controller.hasScreenCapturePermission ? "完成" : "稍后配置") {
+                Button(controller.isAccessibilityTrusted ? "完成" : "稍后配置") {
                     window?.dismissWindow()
                 }
                 .buttonStyle(.plain)
@@ -250,59 +248,5 @@ private struct PermissionOnboardingView: View {
         .padding(.top, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .preferredColorScheme(.dark)
-    }
-
-    private func permissionCardRow(
-        title: String,
-        badge: String,
-        detail: String,
-        granted: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        HStack(spacing: 9) {
-            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                .font(.system(size: 15))
-                .foregroundStyle(granted ? Color(red: 0.25, green: 0.88, blue: 0.48) : .orange)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.94))
-                    Text(badge)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(granted ? Color(red: 0.25, green: 0.88, blue: 0.48) : .orange)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(
-                            (granted ? Color(red: 0.25, green: 0.88, blue: 0.48) : Color.orange).opacity(0.16),
-                            in: .capsule
-                        )
-                }
-                Text(detail)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.white.opacity(0.55))
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 0)
-
-            if granted {
-                Text("已授权")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.25, green: 0.88, blue: 0.48))
-            } else {
-                Button("前往设置", action: action)
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4.5)
-                    .background(Color.accentColor.opacity(0.75), in: .capsule)
-            }
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8.5)
-        .background(Color.white.opacity(0.07), in: .rect(cornerRadius: 11))
     }
 }

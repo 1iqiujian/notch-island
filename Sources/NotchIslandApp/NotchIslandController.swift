@@ -10,7 +10,6 @@ final class NotchIslandController {
     private(set) var state: NotchIslandState
     private(set) var activeDisplay: ActiveDisplayGeometry
     private(set) var visibleEntries: [StatusEntry] = []
-    private(set) var liveStripImages: [StatusEntryID: NSImage] = [:]
     private(set) var entryBadges: [StatusEntryID: NotificationBadge] = [:]
     private(set) var systemStatus: SystemStatusSnapshot
     private(set) var shelfItems: [ShelfItem] = []
@@ -18,16 +17,15 @@ final class NotchIslandController {
     private(set) var rightBarBackdropImage: NSImage?
     private(set) var rightBarFallbackColor: NSColor = NSColor(white: 0.90, alpha: 1)
     private(set) var rightBarBackdropTone: MenuBarBackdropTone = .lightBackdropDarkInk
+    private(set) var rightBarClusterWidth: CGFloat = 290
 
     private(set) var isAccessibilityTrusted = false
-    private(set) var hasScreenCapturePermission = false
     private(set) var isRefreshing = false
     private(set) var isSettingsExpanded = false
     private(set) var isOverlayBypassed = false
     private(set) var isFullscreenHidden = false
     private(set) var isDragHoveringNotch = false
     private(set) var activeHUDEvent: HUDEvent?
-    private(set) var statusMessage: String?
 
     // MARK: - Derived Properties
 
@@ -35,49 +33,57 @@ final class NotchIslandController {
         state.pinnedRightBarEntries(from: visibleEntries)
     }
 
-    var drawerLiveStripEntries: [StatusEntry] {
-        visibleEntries.filter { state.isLiveStrip($0) }
+    var pinnedLiveStripEntries: [StatusEntry] {
+        pinnedRightBarEntries.filter { state.isLiveStrip($0) }
     }
 
-    var drawerGridEntries: [StatusEntry] {
-        visibleEntries.filter { !state.isLiveStrip($0) }
+    /// Transparent click-through holes punched in RightStatusBarPanel over pinned visible Layer-25 Live Strips.
+    var activeRightBarCutouts: [RightBarCutout] {
+        guard !isOverlayBypassed && !isFullscreenHidden else { return [] }
+        return RightBarCutout.compute(
+            pinnedLiveEntries: pinnedLiveStripEntries,
+            geometry: activeDisplay,
+            reservedRightWidth: Double(rightBarClusterWidth)
+        )
     }
 
-    var showsPermissionOrSettingsView: Bool {
-        !isAccessibilityTrusted || isSettingsExpanded
+    /// Pinned right-bar items rendered as icons in our HStack (excluding entries already shining through a live cutout).
+    var renderedRightBarPinnedEntries: [StatusEntry] {
+        let cutoutIDs = Set(activeRightBarCutouts.map(\.entryID))
+        return pinnedRightBarEntries.filter { !cutoutIDs.contains($0.id) }
     }
 
-    var showsScreenCaptureBanner: Bool {
-        let needsCapture = !drawerLiveStripEntries.isEmpty
-            || pinnedRightBarEntries.contains(where: { state.isLiveStrip($0) })
-        return isAccessibilityTrusted && !isSettingsExpanded && !hasScreenCapturePermission && needsCapture
-    }
-
-    var unreadSummary: UnreadSummary? {
+    /// Deduplicated per-application unread list (sorted by unread count descending).
+    var unreadApps: [(entry: StatusEntry, badge: NotificationBadge)] {
         var seenApps: Set<String> = []
-        var badges: [NotificationBadge] = []
-        var leadEntry: StatusEntry?
-        var leadCount = -1
+        var list: [(entry: StatusEntry, badge: NotificationBadge)] = []
 
         for entry in visibleEntries {
             guard !state.isBadgeMuted(entry.id) else { continue }
             guard let badge = entryBadges[entry.id], badge != .none else { continue }
             let dedupKey = entry.appBundlePath ?? entry.bundleIdentifier ?? entry.id.rawValue
             if seenApps.insert(dedupKey).inserted {
-                badges.append(badge)
-                if badge.numericValue > leadCount {
-                    leadCount = badge.numericValue
-                    leadEntry = entry
-                }
+                list.append((entry, badge))
             }
         }
-        let total = NotificationBadge.aggregate(badges)
+        return list.sorted { lhs, rhs in
+            if lhs.badge.numericValue != rhs.badge.numericValue {
+                return lhs.badge.numericValue > rhs.badge.numericValue
+            }
+            return lhs.entry.appName.localizedStandardCompare(rhs.entry.appName) == .orderedAscending
+        }
+    }
+
+    var unreadSummary: UnreadSummary? {
+        let items = unreadApps
+        guard !items.isEmpty else { return nil }
+        let total = NotificationBadge.aggregate(items.map(\.badge))
         guard total != .none else { return nil }
         return UnreadSummary(
             totalBadge: total,
-            leadEntryID: leadEntry?.id,
-            leadAppName: leadEntry?.appName ?? "",
-            unreadAppCount: badges.count
+            leadEntryID: items.first?.entry.id,
+            leadAppName: items.first?.entry.appName ?? "",
+            unreadAppCount: items.count
         )
     }
 
@@ -112,7 +118,6 @@ final class NotchIslandController {
     var preferredDrawerHeight: CGFloat {
         let topClearance = CGFloat(activeDisplay.barHeight) + 4
         let headerHeight: CGFloat = 30
-        let footerHeight: CGFloat = (statusMessage?.isEmpty == false) ? 18 : 0
 
         let bodyHeight: CGFloat
         switch islandState.activeTab ?? .tray {
@@ -141,7 +146,7 @@ final class NotchIslandController {
             bodyHeight = 126
         }
 
-        return topClearance + headerHeight + bodyHeight + footerHeight + 12
+        return topClearance + headerHeight + bodyHeight + 12
     }
 
     private func estimatedUnifiedTrayRows() -> Int {
@@ -150,13 +155,10 @@ final class NotchIslandController {
         var cursorX: CGFloat = 0
         var rows = 1
         for entry in visibleEntries {
-            let itemWidth: CGFloat
-            if state.isLiveStrip(entry), let liveImage = liveStripImages[entry.id] {
-                let renderHeight: CGFloat = 26
-                let aspect = liveImage.size.height > 0 ? (liveImage.size.width / liveImage.size.height) : 4
-                itemWidth = min(max(36, (renderHeight * aspect).rounded()), 240) + 16
+            let itemWidth: CGFloat = if let badgeText = entry.badgeText, !badgeText.isEmpty {
+                TrayTabView.slotHeight + CGFloat(badgeText.count) * 9 + 14
             } else {
-                itemWidth = TrayTabView.slotHeight
+                TrayTabView.slotHeight
             }
             if cursorX > 0 && cursorX + itemWidth > maxRowWidth {
                 rows += 1
@@ -170,22 +172,8 @@ final class NotchIslandController {
 
     // MARK: - Dependencies & Private Tasks
 
-    private struct CaptureTarget: Equatable {
-        let id: StatusEntryID
-        let pid: Int32
-        let frame: EntryRect
-    }
-
-    private struct CaptureRequest: Equatable {
-        let targets: [CaptureTarget]
-        let scaleFactor: CGFloat
-        let isDarkSurface: Bool
-        let fastCadence: Bool
-    }
-
     @ObservationIgnored private let statusService: any StatusEntryInteracting
     @ObservationIgnored private let persistence: any StatePersisting
-    @ObservationIgnored private let captureService: any LiveStripCapturing
     @ObservationIgnored private let badgeService: any NotificationBadgeReading
     @ObservationIgnored private let systemStatusService: any SystemStatusMonitoring
     @ObservationIgnored private let hudService: any SystemHUDIntercepting
@@ -201,12 +189,10 @@ final class NotchIslandController {
 
     @ObservationIgnored private var discoveredEntries: [StatusEntry] = []
     @ObservationIgnored private var discoveryTask: Task<Void, Never>?
-    @ObservationIgnored private var captureTask: Task<Void, Never>?
     @ObservationIgnored private var backdropTask: Task<Void, Never>?
-    @ObservationIgnored private var captureRequest: CaptureRequest?
-    @ObservationIgnored private var retriedStreamIDs: Set<StatusEntryID> = []
     @ObservationIgnored private var badgeMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var badgeRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var liveCutoutMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var fullscreenPeekTask: Task<Void, Never>?
     @ObservationIgnored private var hudDismissTask: Task<Void, Never>?
     @ObservationIgnored private var permissionPollTask: Task<Void, Never>?
@@ -237,7 +223,6 @@ final class NotchIslandController {
     init(
         statusService: any StatusEntryInteracting,
         persistence: any StatePersisting,
-        captureService: any LiveStripCapturing,
         badgeService: any NotificationBadgeReading,
         systemStatusService: any SystemStatusMonitoring,
         hudService: any SystemHUDIntercepting,
@@ -247,7 +232,6 @@ final class NotchIslandController {
     ) {
         self.statusService = statusService
         self.persistence = persistence
-        self.captureService = captureService
         self.badgeService = badgeService
         self.systemStatusService = systemStatusService
         self.hudService = hudService
@@ -281,7 +265,6 @@ final class NotchIslandController {
             return ShelfItem(fileURL: URL(fileURLWithPath: path), origin: .droppedFile, isPinned: true)
         }
 
-        captureService.onStreamStopped = { [weak self] id in self?.handleCaptureStreamStopped(id) }
         systemStatusService.onUpdate = { [weak self] snapshot in self?.systemStatus = snapshot }
         hudService.onHUDEvent = { [weak self] event in self?.presentHUDEvent(event) }
         fileShelfService.onAutoCapturedFile = { [weak self] url in self?.handleAutoCapturedScreenshot(url) }
@@ -305,14 +288,13 @@ final class NotchIslandController {
         workspaceMonitor.start()
         systemStatusService.start()
         shortcutService.start()
-        fileShelfService.setAutoCaptureScreenshots(state.autoCaptureScreenshots)
-        checkScreenCapturePermission()
         refreshBackdropAsync()
         refreshEntriesAsync(report: false)
         startBadgeMonitor()
         refreshActiveDisplayAndFullscreen(forceSync: true)
         syncHUDInterceptor()
-        if !isAccessibilityTrusted || !hasScreenCapturePermission {
+        fileShelfService.setAutoCaptureScreenshots(state.autoCaptureScreenshots)
+        if !isAccessibilityTrusted {
             presentPermissionOnboarding()
         }
     }
@@ -321,7 +303,6 @@ final class NotchIslandController {
         refreshActiveDisplayAndFullscreen(forceSync: true)
         refreshBackdropAsync()
         refreshEntriesAsync(report: false)
-        updateLiveCapture()
     }
 
     func prepareToTerminate() async {
@@ -332,26 +313,23 @@ final class NotchIslandController {
         fileShelfService.stop()
         shortcutService.stop()
         stopOutsideClickMonitor()
-        stopPermissionPolling()
+        stopOnboardingPermissionPolling()
         hudDismissTask?.cancel()
         fullscreenPeekTask?.cancel()
+        liveCutoutMonitorTask?.cancel()
         backdropTask?.cancel()
         discoveryTask?.cancel()
         badgeMonitorTask?.cancel()
         badgeRefreshTask?.cancel()
-        captureTask?.cancel()
-        captureRequest = nil
-        liveStripImages.removeAll()
 
         let retained = Set(shelfItems.filter(\.isPinned).map(\.id))
         fileShelfService.cleanupEphemeralFiles(except: retained)
 
-        await captureService.stopAllStreams()
         await entryActionTask?.value
         await statusService.waitForTemporaryRevealRestoration()
     }
 
-    // MARK: - Wallpaper-Matched Backdrop Sampling
+    // MARK: - Zero-Permission Wallpaper Backdrop & Right-Bar Cutout Tracking
 
     func refreshBackdropAsync() {
         guard !isTerminating else { return }
@@ -360,17 +338,64 @@ final class NotchIslandController {
         backdropTask = Task(priority: .utility) { [weak self, backdropService] in
             let snapshot = await backdropService.sampleRightBarBackdrop(for: geometry)
             guard !Task.isCancelled, let self else { return }
-            let toneChanged = self.rightBarBackdropTone != snapshot.tone
             self.rightBarBackdropImage = snapshot.image
             self.rightBarFallbackColor = snapshot.fallbackColor
             self.rightBarBackdropTone = snapshot.tone
-            if toneChanged {
-                self.updateLiveCapture()
+            self.syncWindows()
+        }
+    }
+
+    func updateRightBarClusterWidth(_ width: CGFloat) {
+        guard abs(width - rightBarClusterWidth) > 2 else { return }
+        rightBarClusterWidth = width
+        syncWindows()
+    }
+
+    private func updateLiveCutoutGeometryMonitor() {
+        let livePins = pinnedLiveStripEntries
+        guard isAccessibilityTrusted, !livePins.isEmpty, !isOverlayBypassed, !isFullscreenHidden, !isTerminating else {
+            liveCutoutMonitorTask?.cancel()
+            liveCutoutMonitorTask = nil
+            return
+        }
+        guard liveCutoutMonitorTask == nil else { return }
+        liveCutoutMonitorTask = Task(priority: .utility) { [weak self, statusService] in
+            let clock = ContinuousClock()
+            while !Task.isCancelled, let self, !self.isTerminating {
+                do {
+                    try await clock.sleep(for: .seconds(3))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, !self.isTerminating else { return }
+                let targets = self.pinnedLiveStripEntries
+                guard !targets.isEmpty else {
+                    self.liveCutoutMonitorTask = nil
+                    return
+                }
+                let updated = await statusService.refreshLiveEntryGeometry(targets)
+                guard !Task.isCancelled, !updated.isEmpty else { continue }
+                self.applyUpdatedEntryGeometry(updated)
             }
         }
     }
 
-    // MARK: - Window & Event-Driven Display Coordination (0% Idle CPU)
+    private func applyUpdatedEntryGeometry(_ updated: [StatusEntry]) {
+        let byID = Dictionary(updated.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        var didChange = false
+        for i in discoveredEntries.indices {
+            if let replacement = byID[discoveredEntries[i].id], discoveredEntries[i] != replacement {
+                discoveredEntries[i] = replacement
+                didChange = true
+            }
+        }
+        if didChange {
+            visibleEntries = state.reconcile(discovered: discoveredEntries)
+            syncWindows()
+        }
+    }
+
+    // MARK: - Window & Event-Driven Display Coordination
 
     func syncWindows() {
         guard !isTerminating else { return }
@@ -383,6 +408,10 @@ final class NotchIslandController {
         )
         rightBarPanel?.update(
             geometry: activeDisplay,
+            backdropImage: rightBarBackdropImage,
+            fallbackColor: rightBarFallbackColor,
+            solidBlackMode: state.showsLeftBezelBackdrop,
+            cutouts: activeRightBarCutouts,
             visible: showBar
         )
         islandPanel?.update(
@@ -413,7 +442,7 @@ final class NotchIslandController {
         if nextFullscreenHidden != isFullscreenHidden {
             isFullscreenHidden = nextFullscreenHidden
             needsSync = true
-            updateLiveCapture()
+            updateLiveCutoutGeometryMonitor()
         }
 
         updateFullscreenPeekWatcher(active: menuHidden)
@@ -423,8 +452,6 @@ final class NotchIslandController {
         }
     }
 
-    /// Runs a gentle check ONLY while inside a true fullscreen Space so cursor top-edge peeks reveal the island.
-    /// Zero polling on normal desktop Spaces.
     private func updateFullscreenPeekWatcher(active: Bool) {
         guard active, !isTerminating else {
             fullscreenPeekTask?.cancel()
@@ -446,7 +473,7 @@ final class NotchIslandController {
         }
     }
 
-    // MARK: - Click-to-Expand & Drag-to-Shelf State Machine
+    // MARK: - Click-to-Expand, Drag-to-Shelf & Smart Direct Bubble Click
 
     func expand(to tab: DrawerTab? = nil) {
         let targetTab = tab ?? islandState.activeTab ?? .tray
@@ -454,13 +481,10 @@ final class NotchIslandController {
         islandState = .expanded(targetTab)
         if !wasExpanded {
             ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(220)
-            checkScreenCapturePermission()
             refreshEntriesAsync(report: false)
-            updatePermissionPolling()
             updateOutsideClickMonitor()
         }
         syncWindows()
-        updateLiveCapture()
     }
 
     func selectTab(_ tab: DrawerTab) {
@@ -473,13 +497,11 @@ final class NotchIslandController {
         isSettingsExpanded = false
         isDragHoveringNotch = false
         stopOutsideClickMonitor()
-        stopPermissionPolling()
         mirroredMenu?.cancelTracking()
         statusService.restoreTemporaryReveal()
         finishGridDrag()
         islandState = .collapsed
         syncWindows()
-        updateLiveCapture()
     }
 
     func toggleExpanded(defaultTab: DrawerTab = .tray) {
@@ -500,28 +522,71 @@ final class NotchIslandController {
         syncWindows()
     }
 
-    func handleBuddingBubbleClicked() {
+    /// Smart Direct bubble interaction:
+    /// - Volume HUD bubble: toggles mute immediately
+    /// - Single unread app: opens/reopens its main `.app` bundle (properly waking Helper-hosted apps like Feishu)
+    /// - Multiple unread apps (or right-click): pops a compact native unread menu directly beneath the bubble
+    func handleBuddingBubbleClicked(anchorView: NSView?, rightClick: Bool) {
         guard let bubble = activeBuddingBubble else {
             expand(to: .tray)
             return
         }
         switch bubble {
-        case .unread(let summary):
-            if let leadID = summary.leadEntryID,
-               let entry = visibleEntries.first(where: { $0.id == leadID }),
-               let app = NSRunningApplication(processIdentifier: entry.pid)
-            {
-                app.activate()
-                statusMessage = "已切换到 \(entry.appName)"
+        case .hud(let event):
+            if event.kind == .volume, let mutedEvent = hudService.toggleVolumeMute() {
+                presentHUDEvent(mutedEvent)
             } else {
                 expand(to: .tray)
             }
-        case .hud:
-            expand(to: .tray)
+        case .unread:
+            let items = unreadApps
+            guard !items.isEmpty else {
+                expand(to: .tray)
+                return
+            }
+            if !rightClick && items.count == 1 {
+                openOwningApplication(for: items[0].entry)
+            } else if let anchorView, anchorView.window != nil {
+                showUnreadBubbleMenu(items, anchoredTo: anchorView)
+            } else {
+                openOwningApplication(for: items[0].entry)
+            }
         }
     }
 
-    // MARK: - HUD Events (Budding Status Capsule Bubble)
+    func openOwningApplication(for entry: StatusEntry) {
+        // Resolve nested helper bundles (e.g. Lark Helper.app -> Lark.app) and use NSWorkspace.openApplication
+        // so closed or minimized main windows reopen cleanly just like clicking the Dock icon.
+        if let appPath = entry.appBundlePath, FileManager.default.fileExists(atPath: appPath) {
+            let appURL = URL(fileURLWithPath: appPath)
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+            return
+        }
+        if let bundleID = entry.bundleIdentifier,
+           let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+        {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+            return
+        }
+        NSRunningApplication(processIdentifier: entry.pid)?.activate()
+    }
+
+    private func showUnreadBubbleMenu(_ items: [(entry: StatusEntry, badge: NotificationBadge)], anchoredTo anchor: NSView) {
+        let target = UnreadBubbleMenuTarget(controller: self)
+        let menu = target.makeMenu(for: items)
+        let y = anchor.isFlipped ? anchor.bounds.maxY + 4 : anchor.bounds.minY - 4
+        mirroredMenu = menu
+        withExtendedLifetime(target) {
+            _ = menu.popUp(positioning: nil, at: NSPoint(x: 0, y: y), in: anchor)
+        }
+        mirroredMenu = nil
+    }
+
+    // MARK: - HUD Events
 
     func presentHUDEvent(_ event: HUDEvent) {
         activeHUDEvent = event
@@ -642,105 +707,55 @@ final class NotchIslandController {
 
     func toggleOverlayBypass() {
         isOverlayBypassed.toggle()
-        statusMessage = isOverlayBypassed ? "已临时隐藏右栏覆盖层（按 ⌥⌘B 恢复）" : "已恢复重写状态栏"
         syncWindows()
-        updateLiveCapture()
+        updateLiveCutoutGeometryMonitor()
     }
 
-    // MARK: - Settings & Permissions
+    // MARK: - Settings & Accessibility-Only Permission Onboarding
 
     func toggleDrawerPinned() {
-        let next = !state.isDrawerPinned
-        reconcile { $0.isDrawerPinned = next }
+        reconcile { $0.isDrawerPinned.toggle() }
         updateOutsideClickMonitor()
-        statusMessage = next ? "已钉住抽屉（保持展开）" : "已取消钉住"
     }
 
     func toggleSettingsView() {
         isSettingsExpanded.toggle()
-        if isSettingsExpanded {
-            checkScreenCapturePermission()
-            updatePermissionPolling()
-        }
         syncWindows()
     }
 
     func openSettingsPanel() {
         isSettingsExpanded = true
         expand(to: .tray)
-        checkScreenCapturePermission()
-        updatePermissionPolling()
     }
 
     func toggleLeftBezelBackdrop() {
         reconcile { $0.showsLeftBezelBackdrop.toggle() }
-        statusMessage = state.showsLeftBezelBackdrop ? "已切换为纯黑顶部隐藏刘海模式" : "已恢复左栏统一壁纸质感"
-        syncWindows()
-        updateLiveCapture()
     }
 
     func toggleAutoCaptureScreenshots() {
         reconcile { $0.autoCaptureScreenshots.toggle() }
         fileShelfService.setAutoCaptureScreenshots(state.autoCaptureScreenshots)
-        statusMessage = state.autoCaptureScreenshots ? "已开启最新截图自动入架" : "已关闭截图自动入架"
     }
 
     func toggleHUDInterception() {
         reconcile { $0.isHUDInterceptionEnabled.toggle() }
         syncHUDInterceptor()
-        statusMessage = state.isHUDInterceptionEnabled ? "已开启刘海音量/亮度 HUD 接管" : "已关闭刘海 HUD 接管"
     }
 
     func toggleLaunchAtLogin() {
         let target = !loginItemService.isEnabled
-        switch loginItemService.setEnabled(target) {
-        case .enabled: statusMessage = "已开启登录时启动"
-        case .disabled: statusMessage = "已关闭登录时启动"
-        case .requiresApproval: statusMessage = "请在系统设置「登录项」中允许刘海灵动岛"
-        case .failed(let reason): statusMessage = "登录启动设置失败：\(reason)"
-        }
-    }
-
-    func openAccessibilitySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
-        statusMessage = "请把 NotchIsland.app 拖入「辅助功能」列表并勾选"
-        updatePermissionPolling()
-    }
-
-    func requestScreenCapturePermission() {
-        captureService.requestScreenCapturePermission()
-        statusMessage = "勾选屏幕录制后请点击「重启生效」"
+        _ = loginItemService.setEnabled(target)
     }
 
     func revealAppInFinder() {
         NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
     }
 
-    func relaunchApp() {
-        let appPath = Bundle.main.bundleURL.path
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", "sleep 0.35; /usr/bin/open \"$1\"", "--", appPath]
-        try? process.run()
-        NSApp.terminate(nil)
-    }
-
     func quitApp() {
         NSApp.terminate(nil)
     }
 
-    private func checkScreenCapturePermission() {
-        let hadPermission = hasScreenCapturePermission
-        hasScreenCapturePermission = captureService.hasScreenCapturePermission()
-        if hasScreenCapturePermission && !hadPermission {
-            refreshBackdropAsync()
-        }
-    }
-
     func presentPermissionOnboarding() {
-        checkScreenCapturePermission()
         isAccessibilityTrusted = statusService.isAccessibilityTrusted(promptIfNeeded: false)
         permissionWindow?.presentCenteredOrDocked()
     }
@@ -757,23 +772,14 @@ final class NotchIslandController {
                 }
                 guard !Task.isCancelled else { return }
                 let nextAX = self.statusService.isAccessibilityTrusted(promptIfNeeded: false)
-                let nextSC = self.captureService.hasScreenCapturePermission()
-                let changed = (nextAX != self.isAccessibilityTrusted) || (nextSC != self.hasScreenCapturePermission)
-                if changed {
+                if nextAX != self.isAccessibilityTrusted {
                     self.isAccessibilityTrusted = nextAX
-                    self.hasScreenCapturePermission = nextSC
                     if nextAX {
                         self.syncHUDInterceptor()
                         self.refreshEntriesAsync(report: false)
+                        self.permissionWindow?.dismissWindow()
+                        return
                     }
-                    if nextSC {
-                        self.refreshBackdropAsync()
-                        self.updateLiveCapture(retryMissing: true)
-                    }
-                }
-                if self.isAccessibilityTrusted && self.hasScreenCapturePermission {
-                    self.permissionWindow?.dismissWindow()
-                    return
                 }
             }
             self?.permissionPollTask = nil
@@ -785,28 +791,14 @@ final class NotchIslandController {
         permissionPollTask = nil
     }
 
-    private func updatePermissionPolling() {
-        if permissionWindow?.isVisible == true {
-            startOnboardingPermissionPolling()
-        } else {
-            stopPermissionPolling()
-        }
-    }
-
-    private func stopPermissionPolling() {
-        stopOnboardingPermissionPolling()
-    }
-
     // MARK: - FloatBar Tray Engine
 
     func refreshEntriesAsync(report: Bool = true) {
         let wasTrusted = isAccessibilityTrusted
         isAccessibilityTrusted = statusService.isAccessibilityTrusted(promptIfNeeded: false)
         if isAccessibilityTrusted && !wasTrusted {
-            statusMessage = nil
             syncHUDInterceptor()
         }
-        checkScreenCapturePermission()
 
         let previous = discoveryTask
         previous?.cancel()
@@ -814,7 +806,6 @@ final class NotchIslandController {
             isRefreshing = false
             discoveredEntries = []
             reconcile()
-            if report || wasTrusted { statusMessage = "请先授予辅助功能权限" }
             return
         }
 
@@ -828,10 +819,6 @@ final class NotchIslandController {
             self.isRefreshing = false
             self.discoveredEntries = entries
             self.reconcile()
-            if report {
-                self.updateLiveCapture(retryMissing: true)
-                self.statusMessage = "已刷新 \(self.visibleEntries.count) 个状态栏图标"
-            }
         }
     }
 
@@ -874,38 +861,34 @@ final class NotchIslandController {
 
     func toggleLiveStrip(for entry: StatusEntry) {
         let next = !state.isLiveStrip(entry)
-        reconcile { $0.setLiveStrip(next, for: entry) }
-        updateLiveCapture(retryMissing: true)
-        statusMessage = next ? "\(entry.appName) 已设为实时监控条" : "\(entry.appName) 已恢复普通图标"
+        reconcile {
+            $0.setLiveStrip(next, for: entry)
+            // Enabling native passthrough live strip also pins it to the right bar so it shines through immediately.
+            if next && !$0.isPinnedToRightBar(entry.id) {
+                $0.togglePinnedToRightBar(entry.id)
+            }
+        }
     }
 
     func togglePinnedToRightBar(for entry: StatusEntry) {
-        let willPin = !state.isPinnedToRightBar(entry.id)
         reconcile { $0.togglePinnedToRightBar(entry.id) }
-        updateLiveCapture(retryMissing: true)
-        statusMessage = willPin ? "已将 \(entry.appName) 钉选到右栏" : "已取消 \(entry.appName) 右栏钉选"
     }
 
     func toggleBadgeMuted(for entry: StatusEntry) {
         let next = !state.isBadgeMuted(entry.id)
         reconcile { $0.setBadgeMuted(next, for: entry.id) }
-        statusMessage = next ? "已忽略 \(entry.appName) 红点通知" : "已恢复 \(entry.appName) 红点通知"
     }
 
     func hideEntry(_ entry: StatusEntry) {
         reconcile { $0.hide(entry.id) }
-        statusMessage = "已隐藏 \(entry.appName)（可在设置中恢复）"
     }
 
     func unhideAllEntries() {
         reconcile { $0.unhideAll() }
-        statusMessage = "已恢复全部隐藏图标"
     }
 
     func quitOwningApp(for entry: StatusEntry) {
-        if statusService.quitOwningApp(for: entry) {
-            statusMessage = "正在退出 \(entry.appName)"
-        }
+        _ = statusService.quitOwningApp(for: entry)
     }
 
     func beginGridDrag(_ id: StatusEntryID) {
@@ -946,7 +929,7 @@ final class NotchIslandController {
         }
         syncWindows()
         refreshBadgesAsync()
-        updateLiveCapture()
+        updateLiveCutoutGeometryMonitor()
     }
 
     private func runEntryAction(
@@ -965,9 +948,7 @@ final class NotchIslandController {
             }
             await statusService.waitForTemporaryRevealRestoration()
             guard !Task.isCancelled else { return }
-            if let outcome = await action(), !Task.isCancelled {
-                self?.report(outcome, entry: entry, rightClick: rightClick)
-            }
+            _ = await action()
         }
     }
 
@@ -977,106 +958,14 @@ final class NotchIslandController {
         let rect = anchorRect.isEmpty ? anchor.bounds : anchorRect
         let y = anchor.isFlipped ? rect.maxY + 4 : rect.minY - 4
         mirroredMenu = menu
-        report(.mirroredMenuOpened(itemCount: nodes.count(where: { !$0.isSeparator })), entry: entry, rightClick: false)
         withExtendedLifetime(target) {
             _ = menu.popUp(positioning: nil, at: NSPoint(x: rect.minX, y: y), in: anchor)
         }
         mirroredMenu = nil
         guard let path = target.selectedPath, !Task.isCancelled else { return }
-        Task { [weak self, statusService] in
-            let outcome = await statusService.pressMirroredMenuItem(for: entry, path: path)
-            self?.report(outcome, entry: entry, rightClick: false)
+        Task { [statusService] in
+            _ = await statusService.pressMirroredMenuItem(for: entry, path: path)
         }
-    }
-
-    private func report(_ outcome: TriggerOutcome, entry: StatusEntry, rightClick: Bool) {
-        switch outcome {
-        case .mirroredMenuOpened(let count):
-            statusMessage = "\(entry.appName) · \(count) 个菜单项"
-        case .mirroredMenuItemPressed(let title):
-            statusMessage = "已执行 \(entry.appName) · \(title)"
-        case .triggered:
-            statusMessage = rightClick ? "已转发右键 · \(entry.appName)" : "已触发 \(entry.appName)"
-        case .temporarilyRevealedAndTriggered:
-            statusMessage = "已临时移出并打开 \(entry.appName)"
-        case .activatedOwningApp:
-            statusMessage = "已切换到 \(entry.appName)"
-        case .accessibilityDenied:
-            statusMessage = "需要辅助功能权限"
-        case .entryNotFound:
-            statusMessage = "未找到 \(entry.appName)，请刷新"
-        case .actionFailed(let code):
-            statusMessage = "触发 \(entry.appName) 失败 (\(code))"
-        }
-    }
-
-    // MARK: - Live Strip Capture (Adaptive Dark/Light Contrast)
-
-    func updateLiveCapture(retryMissing: Bool = false) {
-        guard !isTerminating else { return }
-        if retryMissing { retriedStreamIDs.removeAll() }
-
-        var desired: [StatusEntry] = []
-        if islandState == .expanded(.tray) {
-            desired.append(contentsOf: drawerLiveStripEntries)
-        }
-        if !isOverlayBypassed && !isFullscreenHidden {
-            for entry in pinnedRightBarEntries where state.isLiveStrip(entry) {
-                if !desired.contains(where: { $0.id == entry.id }) {
-                    desired.append(entry)
-                }
-            }
-        }
-
-        let visibleDesired = desired.filter { !$0.isOccludedByNotch }
-        guard !visibleDesired.isEmpty, hasScreenCapturePermission else {
-            if captureRequest != nil {
-                captureRequest = nil
-                captureTask?.cancel()
-                captureTask = Task { [captureService] in
-                    await captureService.stopAllStreams()
-                }
-            }
-            return
-        }
-
-        let scale = NotchWindowLayout.screen(for: activeDisplay.displayID)?.backingScaleFactor ?? 2
-        let isDarkSurface = islandState == .expanded(.tray)
-            ? true
-            : (state.showsLeftBezelBackdrop || rightBarBackdropTone.isDarkBackdrop)
-        let request = CaptureRequest(
-            targets: visibleDesired.map { CaptureTarget(id: $0.id, pid: $0.pid, frame: $0.frame) },
-            scaleFactor: scale,
-            isDarkSurface: isDarkSurface,
-            fastCadence: islandState == .expanded(.tray)
-        )
-        guard request != captureRequest else { return }
-        captureRequest = request
-        captureTask?.cancel()
-        captureTask = Task { [weak self, captureService] in
-            await captureService.updateActiveStreams(
-                entries: visibleDesired,
-                scaleFactor: scale,
-                isDarkSurface: isDarkSurface,
-                fastCadence: request.fastCadence
-            ) { [weak self] id, image in
-                guard let self else { return }
-                let prevSize = self.liveStripImages[id]?.size
-                self.liveStripImages[id] = image
-                // Re-sync drawer height once the auto-trimmed live strip width arrives.
-                if self.islandState == .expanded(.tray) && prevSize != image.size {
-                    self.syncWindows()
-                }
-            }
-        }
-    }
-
-    private func handleCaptureStreamStopped(_ id: StatusEntryID) {
-        liveStripImages.removeValue(forKey: id)
-        guard !retriedStreamIDs.contains(id) else { return }
-        retriedStreamIDs.insert(id)
-        captureRequest = nil
-        refreshEntriesAsync(report: false)
     }
 
     // MARK: - Low-Overhead Badge Monitor (5s cadence + instant on app activation)
@@ -1119,7 +1008,6 @@ final class NotchIslandController {
     // MARK: - File Shelf Operations
 
     func addDroppedFileURLs(_ urls: [URL]) {
-        var added = 0
         for url in urls {
             let standardized = url.standardizedFileURL
             guard FileManager.default.fileExists(atPath: standardized.path) else { continue }
@@ -1132,26 +1020,18 @@ final class NotchIslandController {
                     ShelfItem(fileURL: standardized, origin: .droppedFile, isPinned: pinned),
                     at: 0
                 )
-                added += 1
             }
-        }
-        if added > 0 {
-            statusMessage = "已暂存 \(added) 个文件引用"
         }
         expand(to: .shelf)
     }
 
     func addDroppedImage(_ image: NSImage) {
         let stamp = Int(Date().timeIntervalSince1970)
-        guard let url = fileShelfService.cacheEphemeralImage(image, suggestedName: "剪贴图片-\(stamp).png") else {
-            statusMessage = "图片暂存失败"
-            return
-        }
+        guard let url = fileShelfService.cacheEphemeralImage(image, suggestedName: "剪贴图片-\(stamp).png") else { return }
         shelfItems.insert(
             ShelfItem(fileURL: url, origin: .ephemeralImage, isPinned: false, isEphemeralCache: true),
             at: 0
         )
-        statusMessage = "已暂存图片到暂存架"
         expand(to: .shelf)
     }
 
@@ -1164,7 +1044,6 @@ final class NotchIslandController {
             ShelfItem(fileURL: standardized, origin: .autoScreenshot, isPinned: false),
             at: 0
         )
-        statusMessage = "已自动收录新截图：\(standardized.lastPathComponent)"
         if islandState.isExpanded {
             syncWindows()
         }
@@ -1179,7 +1058,6 @@ final class NotchIslandController {
         let nextPinned = !shelfItems[index].isPinned
         shelfItems[index].isPinned = nextPinned
         reconcile { $0.setShelfPathPinned(nextPinned, path: item.fileURL.path) }
-        statusMessage = nextPinned ? "已钉住（重启保留）：\(item.displayName)" : "已取消钉住：\(item.displayName)"
     }
 
     func removeShelfItem(_ item: ShelfItem) {
@@ -1199,7 +1077,6 @@ final class NotchIslandController {
         for item in removed where item.isEphemeralCache {
             try? FileManager.default.removeItem(at: item.fileURL)
         }
-        statusMessage = "已清空未钉选暂存项"
         syncWindows()
     }
 
@@ -1207,7 +1084,6 @@ final class NotchIslandController {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(item.fileURL.path, forType: .string)
-        statusMessage = "已复制路径：\(item.displayName)"
     }
 
     func revealShelfItemInFinder(_ item: ShelfItem) {
@@ -1216,19 +1092,71 @@ final class NotchIslandController {
 
     func shareShelfItemsViaAirDrop(_ items: [ShelfItem], from view: NSView) {
         let urls = items.map(\.fileURL).filter { FileManager.default.fileExists(atPath: $0.path) }
-        guard !urls.isEmpty else {
-            statusMessage = "没有可隔空投送的有效文件"
-            return
-        }
-        if fileShelfService.shareViaAirDrop(urls, from: view) {
-            statusMessage = "已打开隔空投送（\(urls.count) 项）"
-        } else {
-            statusMessage = "当前环境无法启动隔空投送"
-        }
+        guard !urls.isEmpty else { return }
+        _ = fileShelfService.shareViaAirDrop(urls, from: view)
     }
 
     func setShelfDragOutActive(_ active: Bool) {
         isShelfDragOutActive = active
+    }
+}
+
+// MARK: - Unread Bubble Compact Menu Delegate
+
+private final class UnreadBubbleMenuTarget: NSObject {
+    private weak var controller: NotchIslandController?
+    private var entriesByTag: [Int: StatusEntry] = [:]
+
+    init(controller: NotchIslandController) {
+        self.controller = controller
+    }
+
+    func makeMenu(for items: [(entry: StatusEntry, badge: NotificationBadge)]) -> NSMenu {
+        let menu = NSMenu()
+        for (index, pair) in items.enumerated() {
+            entriesByTag[index] = pair.entry
+            let countLabel = pair.badge.displayText.map { $0.isEmpty ? "新消息" : "\($0) 条未读" } ?? "新消息"
+            let item = NSMenuItem(title: "\(pair.entry.appName)  ·  \(countLabel)", action: #selector(openEntry(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            if let icon = controller?.icon(for: pair.entry).copy() as? NSImage {
+                icon.size = NSSize(width: 16, height: 16)
+                item.image = icon
+            }
+            menu.addItem(item)
+        }
+
+        menu.addItem(.separator())
+
+        let muteSubmenu = NSMenu()
+        for (index, pair) in items.enumerated() {
+            let muteItem = NSMenuItem(title: "忽略 \(pair.entry.appName) 红点", action: #selector(muteEntry(_:)), keyEquivalent: "")
+            muteItem.target = self
+            muteItem.tag = index
+            muteSubmenu.addItem(muteItem)
+        }
+        let muteParent = NSMenuItem(title: "忽略红点通知", action: nil, keyEquivalent: "")
+        muteParent.submenu = muteSubmenu
+        menu.addItem(muteParent)
+
+        let expandItem = NSMenuItem(title: "展开灵动岛", action: #selector(expandIsland), keyEquivalent: "")
+        expandItem.target = self
+        menu.addItem(expandItem)
+        return menu
+    }
+
+    @objc private func openEntry(_ sender: NSMenuItem) {
+        guard let entry = entriesByTag[sender.tag] else { return }
+        controller?.openOwningApplication(for: entry)
+    }
+
+    @objc private func muteEntry(_ sender: NSMenuItem) {
+        guard let entry = entriesByTag[sender.tag] else { return }
+        controller?.toggleBadgeMuted(for: entry)
+    }
+
+    @objc private func expandIsland() {
+        controller?.expand(to: .tray)
     }
 }
 

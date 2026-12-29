@@ -2,26 +2,16 @@ import AppKit
 import CoreGraphics
 import ImageIO
 import NotchIslandDomain
-import OSLog
-import ScreenCaptureKit
 
-/// Samples an opaque top-right strip of the live desktop wallpaper and macOS 26 menu bar backdrop
-/// (`windowLayer < 0`, strictly excluding native layer 24/25 status items) so the Rewritten Status Bar
-/// seamlessly matches the left menu bar without letting underlying native icons bleed through.
+/// Samples an opaque top-right strip of the desktop wallpaper purely from `NSWorkspace.desktopImageURL`
+/// (zero Screen Recording permission, zero ScreenCaptureKit, zero purple privacy dot) so the Rewritten
+/// Status Bar matches the left native menu bar while blocking underlying native icons outside passthrough cutouts.
 final class MenuBarBackdropService: MenuBarBackdropSampling {
-    private let logger = Logger(subsystem: "com.jensen.notchisland", category: "MenuBarBackdrop")
-
     func sampleRightBarBackdrop(for geometry: ActiveDisplayGeometry) async -> MenuBarBackdropSnapshot {
         let screen = NotchWindowLayout.screen(for: geometry.displayID) ?? NotchWindowLayout.activeScreen()
         let scale = screen?.backingScaleFactor ?? 2
         let isSystemDark = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let desktopURL = screen.flatMap { NSWorkspace.shared.desktopImageURL(for: $0) }
-
-        if CGPreflightScreenCaptureAccess(),
-           let captured = await captureDesktopStripViaSCK(geometry: geometry, scale: scale)
-        {
-            return captured
-        }
 
         if let cropped = await WallpaperCropWorker.cropRightBarStrip(
             desktopURL: desktopURL,
@@ -45,78 +35,6 @@ final class MenuBarBackdropService: MenuBarBackdropSampling {
             tone: isSystemDark ? .darkBackdropLightInk : .lightBackdropDarkInk
         )
     }
-
-    private func captureDesktopStripViaSCK(
-        geometry: ActiveDisplayGeometry,
-        scale: CGFloat
-    ) async -> MenuBarBackdropSnapshot? {
-        do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            let displayID = CGDirectDisplayID(geometry.displayID)
-            guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first
-            else { return nil }
-
-            let displayBounds = CGDisplayBounds(scDisplay.displayID)
-            let relativeX = max(0, geometry.rightBarMinX - Double(displayBounds.minX))
-            let stripWidth = min(geometry.rightBarWidth, Double(displayBounds.width) - relativeX)
-            let stripHeight = geometry.barHeight
-            guard stripWidth > 4, stripHeight > 4 else { return nil }
-
-            let sourceRect = CGRect(x: relativeX, y: 0, width: stripWidth, height: stripHeight)
-            let bgWindows = content.windows.filter { window in
-                window.windowLayer < 0 && window.frame.intersects(displayBounds)
-            }
-
-            let config = SCStreamConfiguration()
-            config.sourceRect = sourceRect
-            config.width = max(1, Int((stripWidth * Double(scale)).rounded()))
-            config.height = max(1, Int((stripHeight * Double(scale)).rounded()))
-            config.showsCursor = false
-            config.capturesAudio = false
-
-            // Strategy 1: Composite only desktop & WindowServer top-gradient layers (excludes layer 0..101).
-            if !bgWindows.isEmpty {
-                let filter = SCContentFilter(display: scDisplay, including: bgWindows)
-                if let raw = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
-                   let analyzed = await WallpaperCropWorker.analyzeCapturedStrip(raw),
-                   analyzed.opaqueCoverage >= 0.85
-                {
-                    return MenuBarBackdropSnapshot(
-                        image: NSImage(cgImage: analyzed.image, size: CGSize(width: stripWidth, height: stripHeight)),
-                        fallbackColor: analyzed.averageColor.nsColor,
-                        tone: MenuBarBackdropTone.fromLuminance(analyzed.luminance)
-                    )
-                }
-            }
-
-            // Strategy 2: Capture the Wallpaper window directly and crop the top-right strip.
-            if let wallpaperWindow = bgWindows.first(where: {
-                ($0.title ?? "").localizedCaseInsensitiveContains("Wallpaper")
-                    || $0.frame.width >= displayBounds.width - 2 && $0.frame.height >= displayBounds.height - 2
-            }) {
-                let filter = SCContentFilter(desktopIndependentWindow: wallpaperWindow)
-                let winConfig = SCStreamConfiguration()
-                winConfig.sourceRect = sourceRect
-                winConfig.width = config.width
-                winConfig.height = config.height
-                winConfig.showsCursor = false
-                winConfig.ignoreShadowsSingleWindow = true
-                if let raw = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: winConfig),
-                   let analyzed = await WallpaperCropWorker.analyzeCapturedStrip(raw),
-                   analyzed.opaqueCoverage >= 0.85
-                {
-                    return MenuBarBackdropSnapshot(
-                        image: NSImage(cgImage: analyzed.image, size: CGSize(width: stripWidth, height: stripHeight)),
-                        fallbackColor: analyzed.averageColor.nsColor,
-                        tone: MenuBarBackdropTone.fromLuminance(analyzed.luminance)
-                    )
-                }
-            }
-        } catch {
-            logger.debug("SCK desktop backdrop capture unavailable: \(error.localizedDescription)")
-        }
-        return nil
-    }
 }
 
 private struct RGBTriple: Sendable {
@@ -133,7 +51,6 @@ private struct RGBTriple: Sendable {
 private struct StripAnalysis: Sendable {
     let image: CGImage
     let luminance: Double
-    let opaqueCoverage: Double
     let averageColor: RGBTriple
 }
 
@@ -143,11 +60,6 @@ private nonisolated enum WallpaperCropWorker {
     private static let bitmapInfo = CGBitmapInfo(rawValue:
         CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
     )
-
-    @concurrent
-    static func analyzeCapturedStrip(_ cgImage: CGImage) async -> StripAnalysis? {
-        renderAndMeasure(cgImage)
-    }
 
     @concurrent
     static func cropRightBarStrip(
@@ -262,8 +174,7 @@ private nonisolated enum WallpaperCropWorker {
         var sumR: Double = 0
         var sumG: Double = 0
         var sumB: Double = 0
-        var opaqueSamples = 0
-        var totalSamples = 0
+        var samples = 0
 
         let stepX = max(1, width / 64)
         let stepY = max(1, height / 16)
@@ -271,25 +182,19 @@ private nonisolated enum WallpaperCropWorker {
             let row = ptr.advanced(by: y * rowBytes)
             for x in stride(from: 0, to: width, by: stepX) {
                 let offset = x * 4
-                let a = Int(row[offset + 3])
-                totalSamples += 1
-                if a >= 230 {
-                    opaqueSamples += 1
-                    sumB += Double(row[offset]) / 255.0
-                    sumG += Double(row[offset + 1]) / 255.0
-                    sumR += Double(row[offset + 2]) / 255.0
-                }
+                samples += 1
+                sumB += Double(row[offset]) / 255.0
+                sumG += Double(row[offset + 1]) / 255.0
+                sumR += Double(row[offset + 2]) / 255.0
             }
         }
 
-        let coverage = totalSamples > 0 ? Double(opaqueSamples) / Double(totalSamples) : 0
-        let denom = Double(max(1, opaqueSamples))
+        let denom = Double(max(1, samples))
         let avgR = sumR / denom
         let avgG = sumG / denom
         let avgB = sumB / denom
         let luminance = 0.2126 * avgR + 0.7152 * avgG + 0.0722 * avgB
 
-        // Force alpha to 255 across the output buffer so the right bar is strictly opaque (zero ghosting).
         for i in stride(from: 3, to: byteCount, by: 4) {
             ptr[i] = 255
         }
@@ -315,7 +220,6 @@ private nonisolated enum WallpaperCropWorker {
         return StripAnalysis(
             image: opaqueImage,
             luminance: luminance,
-            opaqueCoverage: coverage,
             averageColor: RGBTriple(r: avgR, g: avgG, b: avgB)
         )
     }

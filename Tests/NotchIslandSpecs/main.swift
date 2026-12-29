@@ -163,6 +163,36 @@ struct NotchIslandSpecsRunner {
               MenuBarBackdropTone.fromLuminance(0.30) == .darkBackdropLightInk
                   && MenuBarBackdropTone.fromLuminance(0.78) == .lightBackdropDarkInk)
 
+        // Native Passthrough Cutout specs (zero Screen Recording)
+        let liveVisible = StatusEntry(
+            id: StatusEntryID(bundleIdentifier: "eu.exelban.Stats", appName: "Stats", axIdentifier: "", itemIndex: 0),
+            pid: 42, bundleIdentifier: "eu.exelban.Stats", appName: "Stats", itemIndex: 0,
+            axIdentifier: "", axTitle: "", axDescription: "合并模块",
+            frame: EntryRect(x: 904, y: 4, width: 200, height: 24),
+            isOccludedByNotch: false, isSystemItem: false
+        )
+        let liveOccluded = StatusEntry(
+            id: StatusEntryID(bundleIdentifier: "com.example.Hidden", appName: "Hidden", axIdentifier: "", itemIndex: 0),
+            pid: 43, bundleIdentifier: "com.example.Hidden", appName: "Hidden", itemIndex: 0,
+            axIdentifier: "", axTitle: "", axDescription: "",
+            frame: EntryRect(x: 700, y: 4, width: 120, height: 24),
+            isOccludedByNotch: true, isSystemItem: false
+        )
+        let liveColliding = StatusEntry(
+            id: StatusEntryID(bundleIdentifier: "com.example.Overlap", appName: "Overlap", axIdentifier: "", itemIndex: 0),
+            pid: 44, bundleIdentifier: "com.example.Overlap", appName: "Overlap", itemIndex: 0,
+            axIdentifier: "", axTitle: "", axDescription: "",
+            frame: EntryRect(x: 1180, y: 4, width: 180, height: 24),
+            isOccludedByNotch: false, isSystemItem: false
+        )
+        let cutouts = RightBarCutout.compute(
+            pinnedLiveEntries: [liveVisible, liveOccluded, liveColliding],
+            geometry: builtIn,
+            reservedRightWidth: 310
+        )
+        check("Cutout punches exact local hole for safe visible live strip and rejects occluded/colliding items",
+              cutouts == [RightBarCutout(entryID: liveVisible.id, localMinX: 56, localWidth: 200)])
+
         print("NotchIslandSpecs: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

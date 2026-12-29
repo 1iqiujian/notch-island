@@ -19,21 +19,6 @@ protocol StatusEntryInteracting {
     func quitOwningApp(for entry: StatusEntry) -> Bool
 }
 
-/// On-demand ScreenCaptureKit capture service for Live Strips (zero purple menu bar pill).
-protocol LiveStripCapturing: AnyObject {
-    var onStreamStopped: (@MainActor (StatusEntryID) -> Void)? { get set }
-    func hasScreenCapturePermission() -> Bool
-    func requestScreenCapturePermission()
-    func updateActiveStreams(
-        entries: [StatusEntry],
-        scaleFactor: CGFloat,
-        isDarkSurface: Bool,
-        fastCadence: Bool,
-        onFrame: @escaping @MainActor (StatusEntryID, NSImage) -> Void
-    ) async
-    func stopAllStreams() async
-}
-
 /// Persists `NotchIslandState` across launches.
 protocol StatePersisting {
     func load() -> NotchIslandState
@@ -59,6 +44,7 @@ protocol SystemHUDIntercepting: AnyObject {
     var onHUDEvent: (@MainActor (HUDEvent) -> Void)? { get set }
     var isRunning: Bool { get }
     func startIfPossible() -> Bool
+    func toggleVolumeMute() -> HUDEvent?
     func stop()
 }
 

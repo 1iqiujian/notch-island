@@ -7,6 +7,13 @@ import NotchIslandDomain
 final class SystemStatusMonitorService: NSObject, SystemStatusMonitoring {
     var onUpdate: (@MainActor (SystemStatusSnapshot) -> Void)?
 
+    private struct ClockPrefs: Equatable {
+        let showSeconds: Bool
+        let showDayOfWeek: Bool
+        let showDate: Bool
+        let use24Hour: Bool
+    }
+
     private let notifications = DistributedNotificationCenter.default()
     private let inputChanged = Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
     private var clockTask: Task<Void, Never>?
@@ -14,22 +21,14 @@ final class SystemStatusMonitorService: NSObject, SystemStatusMonitoring {
     private var lastSnapshot: SystemStatusSnapshot?
     private let clockFormatter = DateFormatter()
     private var clockLocale: Locale?
+    private var lastClockPrefs: ClockPrefs?
+    private var cachedInput: (label: String, id: String) = ("En", "")
+    private var cachedWiFi: (poweredOn: Bool, connected: Bool, bars: Int) = (true, false, 0)
+    private var cachedBattery: (percentage: Int?, charging: Bool, pluggedIn: Bool) = (nil, false, false)
 
     func currentSnapshot() -> SystemStatusSnapshot {
-        let input = inputSource()
-        let wifi = wifiStatus()
-        let battery = batteryStatus()
-        return SystemStatusSnapshot(
-            inputSourceLabel: input.label,
-            inputSourceID: input.id,
-            isWiFiPoweredOn: wifi.poweredOn,
-            isWiFiConnected: wifi.connected,
-            wifiSignalBars: wifi.bars,
-            batteryPercentage: battery.percentage,
-            isBatteryCharging: battery.charging,
-            isBatteryPluggedIn: battery.pluggedIn,
-            clockText: clockText(at: .now)
-        )
+        refreshHardwareMetrics()
+        return makeSnapshot(at: .now)
     }
 
     func start() {
@@ -39,17 +38,28 @@ final class SystemStatusMonitorService: NSObject, SystemStatusMonitoring {
             object: nil,
             suspensionBehavior: .deliverImmediately
         )
+        refreshHardwareMetrics()
+        publishClockTick()
+
         clockTask = Task { [weak self] in
             while !Task.isCancelled {
-                let seconds = Date.now.timeIntervalSince1970
-                let untilMinute = 60 - seconds.truncatingRemainder(dividingBy: 60)
+                let showSeconds = self?.readClockPrefs().showSeconds ?? false
+                let now = Date.now.timeIntervalSince1970
+                let sleepSeconds: Double
+                if showSeconds {
+                    let frac = now.truncatingRemainder(dividingBy: 1.0)
+                    sleepSeconds = max(0.05, 1.0 - frac + 0.01)
+                } else {
+                    let sec = now.truncatingRemainder(dividingBy: 60.0)
+                    sleepSeconds = max(0.2, 60.0 - sec + 0.02)
+                }
                 do {
-                    try await Task.sleep(for: .seconds(untilMinute))
+                    try await Task.sleep(for: .seconds(sleepSeconds))
                 } catch {
                     return
                 }
                 guard !Task.isCancelled, let self else { return }
-                self.publish()
+                self.publishClockTick()
             }
         }
         metricsTask = Task { [weak self] in
@@ -60,10 +70,10 @@ final class SystemStatusMonitorService: NSObject, SystemStatusMonitoring {
                     return
                 }
                 guard !Task.isCancelled, let self else { return }
-                self.publish()
+                self.refreshHardwareMetrics()
+                self.publishClockTick()
             }
         }
-        publish()
     }
 
     func stop() {
@@ -83,15 +93,84 @@ final class SystemStatusMonitorService: NSObject, SystemStatusMonitoring {
     @objc private nonisolated func inputSourceDidChange(_ notification: Notification) {
         Task { @MainActor [weak self] in
             guard let self, clockTask != nil else { return }
-            publish()
+            self.cachedInput = self.inputSource()
+            self.publishClockTick()
         }
     }
 
-    private func publish() {
-        let snapshot = currentSnapshot()
+    private func refreshHardwareMetrics() {
+        cachedInput = inputSource()
+        cachedWiFi = wifiStatus()
+        cachedBattery = batteryStatus()
+    }
+
+    private func publishClockTick() {
+        let snapshot = makeSnapshot(at: .now)
         guard snapshot != lastSnapshot else { return }
         lastSnapshot = snapshot
         onUpdate?(snapshot)
+    }
+
+    private func makeSnapshot(at date: Date) -> SystemStatusSnapshot {
+        SystemStatusSnapshot(
+            inputSourceLabel: cachedInput.label,
+            inputSourceID: cachedInput.id,
+            isWiFiPoweredOn: cachedWiFi.poweredOn,
+            isWiFiConnected: cachedWiFi.connected,
+            wifiSignalBars: cachedWiFi.bars,
+            batteryPercentage: cachedBattery.percentage,
+            isBatteryCharging: cachedBattery.charging,
+            isBatteryPluggedIn: cachedBattery.pluggedIn,
+            clockText: clockText(at: date)
+        )
+    }
+
+    private func readClockPrefs() -> ClockPrefs {
+        let defaults = UserDefaults(suiteName: "com.apple.menuextra.clock")
+        let showSeconds = defaults?.bool(forKey: "ShowSeconds") ?? false
+        let showDayOfWeek: Bool = defaults?.object(forKey: "ShowDayOfWeek") == nil
+            ? true
+            : (defaults?.bool(forKey: "ShowDayOfWeek") ?? true)
+        // macOS ShowDate: 0 = when space allows (show), 1 = always, 2 = never.
+        let showDateRaw = defaults?.object(forKey: "ShowDate") as? Int ?? 0
+        let showDate = showDateRaw != 2
+        let use24Hour: Bool
+        if let explicit24 = defaults?.object(forKey: "Show24Hour") as? Bool {
+            use24Hour = explicit24
+        } else {
+            use24Hour = !(DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: Locale.current)?.contains("a") ?? false)
+        }
+        return ClockPrefs(
+            showSeconds: showSeconds,
+            showDayOfWeek: showDayOfWeek,
+            showDate: showDate,
+            use24Hour: use24Hour
+        )
+    }
+
+    private func clockText(at date: Date) -> String {
+        let locale = Locale.current
+        let prefs = readClockPrefs()
+        if clockLocale != locale || lastClockPrefs != prefs {
+            clockLocale = locale
+            lastClockPrefs = prefs
+            clockFormatter.locale = locale
+            clockFormatter.timeZone = .autoupdatingCurrent
+            if locale.language.languageCode?.identifier == "zh" {
+                var parts: [String] = []
+                if prefs.showDate { parts.append("M月d日") }
+                if prefs.showDayOfWeek { parts.append("EEE") }
+                parts.append(prefs.showSeconds ? "HH:mm:ss" : "HH:mm")
+                clockFormatter.dateFormat = parts.joined(separator: " ")
+            } else {
+                var template = ""
+                if prefs.showDate { template += "MMMd" }
+                if prefs.showDayOfWeek { template += "EEE" }
+                template += prefs.showSeconds ? "jms" : "jm"
+                clockFormatter.setLocalizedDateFormatFromTemplate(template)
+            }
+        }
+        return clockFormatter.string(from: date)
     }
 
     private func inputSource() -> (label: String, id: String) {
@@ -146,20 +225,5 @@ final class SystemStatusMonitorService: NSObject, SystemStatusMonitoring {
             )
         }
         return (nil, false, false)
-    }
-
-    private func clockText(at date: Date) -> String {
-        let locale = Locale.current
-        if clockLocale != locale {
-            clockLocale = locale
-            clockFormatter.locale = locale
-            clockFormatter.timeZone = .autoupdatingCurrent
-            if locale.language.languageCode?.identifier == "zh" {
-                clockFormatter.dateFormat = "M月d日 EEE HH:mm"
-            } else {
-                clockFormatter.setLocalizedDateFormatFromTemplate("MMMdEEEjm")
-            }
-        }
-        return clockFormatter.string(from: date)
     }
 }

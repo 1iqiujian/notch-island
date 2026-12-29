@@ -36,18 +36,8 @@ struct NotchDrawerContentView: View {
             }
             .padding(.top, 4)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if let message = controller.statusMessage, !message.isEmpty {
-                Text(message)
-                    .font(.system(size: 10))
-                    .foregroundStyle(Color.white.opacity(0.48))
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 24)
-                    .frame(height: 18)
-            }
         }
-        .padding(.bottom, 8)
+        .padding(.bottom, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .preferredColorScheme(.dark)
     }

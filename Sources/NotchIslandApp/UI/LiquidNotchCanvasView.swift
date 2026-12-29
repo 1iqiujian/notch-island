@@ -676,6 +676,15 @@ final class LiquidNotchCanvasView: NSView {
         }
     }
 
+    override func rightMouseDown(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if !liveBubbleHitRect.isEmpty && liveBubbleHitRect.contains(local) {
+            controller?.handleBuddingBubbleClicked(anchorView: bubbleHost, rightClick: true)
+            return
+        }
+        super.rightMouseDown(with: event)
+    }
+
     override func mouseUp(with event: NSEvent) {
         let local = convert(event.locationInWindow, from: nil)
         if isPressingBubble {
@@ -683,7 +692,7 @@ final class LiquidNotchCanvasView: NSView {
             updateSpringTargets()
             wakeAnimation()
             if !liveBubbleHitRect.isEmpty && liveBubbleHitRect.contains(local) {
-                controller?.handleBuddingBubbleClicked()
+                controller?.handleBuddingBubbleClicked(anchorView: bubbleHost, rightClick: false)
             }
             return
         }

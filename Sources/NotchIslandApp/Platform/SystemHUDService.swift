@@ -50,6 +50,10 @@ final class SystemHUDService: SystemHUDIntercepting {
         }
     }
 
+    func toggleVolumeMute() -> HUDEvent? {
+        Self.changeVolume(by: nil)
+    }
+
     isolated deinit {
         stop()
     }

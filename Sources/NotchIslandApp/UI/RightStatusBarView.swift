@@ -42,7 +42,12 @@ struct RightStatusBarView: View {
                 RightBarSystemPill(help: "Wi-Fi（点击打开系统面板，⌥点击打开网络设置）") { option in
                     controller.handleSystemWidgetClick(.wifi, optionPressed: option)
                 } content: {
-                    Image(systemName: wifiSymbol)
+                    Image(
+                        systemName: wifiSymbol,
+                        variableValue: controller.systemStatus.isWiFiConnected
+                            ? Double(controller.systemStatus.wifiSignalBars) / 3.0
+                            : nil
+                    )
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(
                             controller.systemStatus.isWiFiPoweredOn && controller.systemStatus.isWiFiConnected

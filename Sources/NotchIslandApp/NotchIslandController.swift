@@ -255,6 +255,9 @@ final class NotchIslandController {
         startDisplayAndFullscreenMonitor()
         syncHUDInterceptor()
         syncWindows()
+        if !isAccessibilityTrusted {
+            expand(to: .tray)
+        }
     }
 
     func handleScreenParametersChanged() {
@@ -439,6 +442,7 @@ final class NotchIslandController {
 
         guard islandState.isExpanded,
               !state.isDrawerPinned,
+              !showsPermissionOrSettingsView,
               mirroredMenu == nil,
               entryActionTask == nil,
               !isGridDragging,
@@ -458,6 +462,7 @@ final class NotchIslandController {
                   !self.isMouseInsideIsland,
                   self.islandState.isExpanded,
                   !self.state.isDrawerPinned,
+                  !self.showsPermissionOrSettingsView,
                   self.mirroredMenu == nil,
                   self.entryActionTask == nil,
                   !self.isGridDragging,
@@ -549,6 +554,7 @@ final class NotchIslandController {
     private func handleGlobalMouseDown(at appKitPoint: NSPoint) {
         guard islandState.isExpanded,
               !state.isDrawerPinned,
+              !showsPermissionOrSettingsView,
               mirroredMenu == nil,
               entryActionTask == nil,
               !isGridDragging,

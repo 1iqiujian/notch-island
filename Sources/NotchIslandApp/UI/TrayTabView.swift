@@ -84,9 +84,9 @@ struct TrayTabView: View {
             HStack(spacing: 10) {
                 VStack(spacing: 6.5) {
                     settingToggleRow(
-                        title: "纯黑顶部隐藏刘海模式",
-                        isOn: controller.state.showsLeftBezelBackdrop
-                    ) { controller.toggleLeftBezelBackdrop() }
+                        title: "右栏整理模式（临时显示全部）",
+                        isOn: controller.isArrangeMode
+                    ) { controller.toggleArrangeMode() }
 
                     settingToggleRow(
                         title: "音量/亮度 HUD 接管",
@@ -109,16 +109,13 @@ struct TrayTabView: View {
 
             HStack(spacing: 6) {
                 actionPill("权限配置弹窗…") { controller.presentPermissionOnboarding() }
-                actionPill("刷新壁纸背景") { controller.refreshBackdropAsync() }
                 if !controller.state.hiddenIDs.isEmpty {
                     actionPill("恢复 \(controller.state.hiddenIDs.count) 个隐藏图标") {
                         controller.unhideAllEntries()
                     }
                 }
                 Spacer(minLength: 0)
-                actionPill(controller.isOverlayBypassed ? "恢复右栏" : "临时隐身 ⌥⌘B") {
-                    controller.toggleOverlayBypass()
-                }
+                actionPill("退出应用") { controller.quitApp() }
             }
             .padding(.top, 2)
         }
@@ -411,18 +408,14 @@ private final class StatusEntryMenuTarget: NSView {
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let controller else { return nil }
         let menu = NSMenu()
-        let isPinned = controller.state.isPinnedToRightBar(entry.id)
+        let isOnRightBar = controller.isEntryVisibleOnNativeRightBar(entry)
         menu.addItem(command(
-            isPinned ? "取消钉选到右栏" : "钉选到右栏（最多 \(NotchIslandState.maxPinnedRightBarItems) 项）",
-            #selector(togglePinnedRightBar)
-        ))
-        menu.addItem(command(
-            controller.state.isLiveStrip(entry) ? "取消右栏原生透视条（恢复普通图标）" : "设为右栏原生透视条（零录屏）",
-            #selector(toggleLiveStrip)
+            isOnRightBar ? "收进灵动岛（移至隔板左侧隐藏）" : "显示到顶栏右侧（移至隔板右侧）",
+            #selector(toggleRightBarVisibility)
         ))
         let isMuted = controller.state.isBadgeMuted(entry.id)
         menu.addItem(command(isMuted ? "恢复此应用红点通知" : "忽略此应用红点通知", #selector(toggleBadgeMuted)))
-        menu.addItem(command("隐藏此图标", #selector(hideEntry)))
+        menu.addItem(command("在抽屉中隐藏此图标", #selector(hideEntry)))
         if !entry.isOccludedByNotch {
             menu.addItem(command("右键点击原图标 (⌥点击)", #selector(forwardRightClick)))
         }
@@ -437,8 +430,11 @@ private final class StatusEntryMenuTarget: NSView {
         return item
     }
 
-    @objc private func togglePinnedRightBar() { controller?.togglePinnedToRightBar(for: entry) }
-    @objc private func toggleLiveStrip() { controller?.toggleLiveStrip(for: entry) }
+    @objc private func toggleRightBarVisibility() {
+        guard let controller else { return }
+        let currentlyVisible = controller.isEntryVisibleOnNativeRightBar(entry)
+        controller.moveEntryAcrossSeparator(entry, toVisibleRightBar: !currentlyVisible)
+    }
     @objc private func toggleBadgeMuted() { controller?.toggleBadgeMuted(for: entry) }
     @objc private func hideEntry() { controller?.hideEntry(entry) }
     @objc private func forwardRightClick() { controller?.forwardRightClick(for: entry) }

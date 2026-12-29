@@ -1,6 +1,5 @@
 import AppKit
 import ApplicationServices
-import Carbon
 import NotchIslandDomain
 import OSLog
 import UniformTypeIdentifiers
@@ -35,10 +34,6 @@ final class AccessibilityStatusService: StatusEntryInteracting {
         let runningKeys = Set(applications.map { Self.iconKey(bundleIdentifier: $0.bundleIdentifier, pid: $0.pid) })
         icons = icons.filter { runningKeys.contains($0.key) }
         return await AccessibilityWorker.discover(applications, displays: DisplayGeometry.current())
-    }
-
-    func refreshLiveEntryGeometry(_ entries: [StatusEntry]) async -> [StatusEntry] {
-        await AccessibilityWorker.refreshGeometry(entries, displays: DisplayGeometry.current())
     }
 
     func icon(for entry: StatusEntry) -> NSImage {
@@ -87,29 +82,8 @@ final class AccessibilityStatusService: StatusEntryInteracting {
         await AccessibilityWorker.rightClick(for: entry, displays: DisplayGeometry.current())
     }
 
-    func triggerNativeSystemWidget(_ widget: SystemWidgetKind) async -> Bool {
-        guard !Task.isCancelled else { return false }
-        let bundleID = widget == .inputSource ? "com.apple.TextInputMenuAgent" : "com.apple.controlcenter"
-        if AXIsProcessTrusted(),
-           let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first,
-           await AccessibilityWorker.pressSystemWidget(widget, pid: app.processIdentifier) {
-            return true
-        }
-        guard widget == .inputSource, !Task.isCancelled else { return false }
-        return Self.selectNextInputSource()
-    }
-
-    private static func selectNextInputSource() -> Bool {
-        guard let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
-              let sources = TISCreateInputSourceList([
-                  kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource as String,
-                  kTISPropertyInputSourceIsSelectCapable as String: true,
-              ] as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource],
-              !sources.isEmpty
-        else { return false }
-        let index = sources.firstIndex(where: { CFEqual($0, current) })
-        guard index == nil || sources.count > 1 else { return false }
-        return TISSelectInputSource(sources[((index ?? -1) + 1) % sources.count]) == noErr
+    func moveEntry(_ entry: StatusEntry, toTopBarX targetX: CGFloat) async -> Bool {
+        await AccessibilityWorker.moveEntry(entry, toTopBarX: targetX)
     }
 
     func triggerOccludedPopoverWithTempReveal(for entry: StatusEntry) async -> TriggerOutcome {
@@ -292,23 +266,6 @@ private nonisolated enum AccessibilityWorker {
     }
 
     @concurrent
-    static func refreshGeometry(_ entries: [StatusEntry], displays: DisplayGeometry) async -> [StatusEntry] {
-        entries.compactMap { entry in
-            guard !Task.isCancelled else { return nil }
-            let frame = currentFrame(for: entry)
-            let occluded = frame.map { displays.isOccluded($0) } ?? true
-            guard occluded != entry.isOccludedByNotch || (frame != nil && frame != entry.frame) else { return nil }
-            return StatusEntry(
-                id: entry.id, pid: entry.pid, bundleIdentifier: entry.bundleIdentifier, appBundlePath: entry.appBundlePath,
-                appName: entry.appName, itemIndex: entry.itemIndex, axIdentifier: entry.axIdentifier,
-                axTitle: entry.axTitle, axDescription: entry.axDescription, frame: frame ?? entry.frame,
-                isOccludedByNotch: occluded, isSystemItem: entry.isSystemItem, hasNativeMenu: entry.hasNativeMenu,
-                badgeText: entry.badgeText
-            )
-        }
-    }
-
-    @concurrent
     static func readMenu(for entry: StatusEntry) async -> [MirroredMenuNode] {
         guard AXIsProcessTrusted(), !Task.isCancelled, let item = matchingItem(for: entry) else { return [] }
         let nodes = menuNodes(of: item, parentPath: [], depth: 0)
@@ -381,48 +338,16 @@ private nonisolated enum AccessibilityWorker {
     }
 
     @concurrent
-    static func pressSystemWidget(_ widget: SystemWidgetKind, pid: pid_t) async -> Bool {
-        guard !Task.isCancelled else { return false }
-        let items = menuBarChildren(pid: pid).filter { string(kAXRoleAttribute, of: $0) == kAXMenuBarItemRole }
-        func descriptionMatches(_ item: AXUIElement, _ terms: [String]) -> Bool {
-            let description = string(kAXDescriptionAttribute, of: item)
-            return terms.contains { description.localizedCaseInsensitiveContains($0) }
-        }
-        func visible(_ item: AXUIElement) -> Bool {
-            frame(of: item).map { !$0.isEmpty } ?? false
-        }
-        func controlCenter() -> AXUIElement? {
-            items.first { identifier(of: $0) == "com.apple.menuextra.controlcenter" }
-                ?? items.first { descriptionMatches($0, ["控制中心", "Control Center"]) }
-        }
-
-        let item: AXUIElement?
-        switch widget {
-        case .clock:
-            item = items.first { identifier(of: $0) == "com.apple.menuextra.clock" }
-                ?? items.first { descriptionMatches($0, ["时钟", "Clock"]) && visible($0) }
-        case .controlCenter:
-            item = controlCenter()
-        case .inputSource:
-            item = items.first(where: visible)
-        case .wifi, .battery:
-            let terms = widget == .wifi ? ["wifi", "Wi-Fi"] : ["battery", "电池"]
-            let visibleItem = items.first { item in
-                let id = identifier(of: item)
-                let matches = terms.contains { id.localizedCaseInsensitiveContains($0) }
-                    || descriptionMatches(item, terms)
-                return matches && (frame(of: item)?.width ?? 0) > 0
-            }
-            item = visibleItem ?? controlCenter()
-        }
-
-        guard let item, !Task.isCancelled else { return false }
-        let before = popoverWindows(pid: pid)
-        let result = press(item)
-        if result == .cannotComplete {
-            return !popoverWindows(pid: pid).isSubset(of: before)
-        }
-        return result == .success
+    static func moveEntry(_ entry: StatusEntry, toTopBarX targetX: CGFloat) async -> Bool {
+        guard AXIsProcessTrusted(), !Task.isCancelled else { return false }
+        guard let current = currentFrame(for: entry),
+              current.y >= -2, current.y < 60, current.x >= 0,
+              let cursor = CGEvent(source: nil)?.location
+        else { return false }
+        guard drag(from: current.center, to: CGPoint(x: targetX, y: current.center.y)) else { return false }
+        await settleDrag()
+        moveCursor(to: cursor)
+        return true
     }
 
     @concurrent

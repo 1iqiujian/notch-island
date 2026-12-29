@@ -183,7 +183,7 @@ private struct PermissionOnboardingView: View {
                     Text("辅助功能")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.94))
-                    Text("读取状态栏图标、原生透视实时条与音量/亮度 HUD")
+                    Text("收纳杂乱状态栏图标、原地镜像菜单与音量/亮度 HUD")
                         .font(.system(size: 10))
                         .foregroundStyle(.white.opacity(0.55))
                         .lineLimit(1)

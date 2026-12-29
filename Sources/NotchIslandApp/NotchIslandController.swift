@@ -11,47 +11,19 @@ final class NotchIslandController {
     private(set) var activeDisplay: ActiveDisplayGeometry
     private(set) var visibleEntries: [StatusEntry] = []
     private(set) var entryBadges: [StatusEntryID: NotificationBadge] = [:]
-    private(set) var systemStatus: SystemStatusSnapshot
     private(set) var shelfItems: [ShelfItem] = []
-
-    private(set) var rightBarBackdropImage: NSImage?
-    private(set) var rightBarFallbackColor: NSColor = NSColor(white: 0.90, alpha: 1)
-    private(set) var rightBarBackdropTone: MenuBarBackdropTone = .lightBackdropDarkInk
-    private(set) var rightBarClusterWidth: CGFloat = 290
 
     private(set) var isAccessibilityTrusted = false
     private(set) var isRefreshing = false
     private(set) var isSettingsExpanded = false
-    private(set) var isOverlayBypassed = false
+    /// When true, the native Menu Bar Separator shrinks to a subtle `|` handle so the user can freely
+    /// `⌘+Drag` any icon or Live Strip (Stats, Surge, etc.) to either side of the divider.
+    private(set) var isArrangeMode = false
     private(set) var isFullscreenHidden = false
     private(set) var isDragHoveringNotch = false
     private(set) var activeHUDEvent: HUDEvent?
 
     // MARK: - Derived Properties
-
-    var pinnedRightBarEntries: [StatusEntry] {
-        state.pinnedRightBarEntries(from: visibleEntries)
-    }
-
-    var pinnedLiveStripEntries: [StatusEntry] {
-        pinnedRightBarEntries.filter { state.isLiveStrip($0) }
-    }
-
-    /// Transparent click-through holes punched in RightStatusBarPanel over pinned visible Layer-25 Live Strips.
-    var activeRightBarCutouts: [RightBarCutout] {
-        guard !isOverlayBypassed && !isFullscreenHidden else { return [] }
-        return RightBarCutout.compute(
-            pinnedLiveEntries: pinnedLiveStripEntries,
-            geometry: activeDisplay,
-            reservedRightWidth: Double(rightBarClusterWidth)
-        )
-    }
-
-    /// Pinned right-bar items rendered as icons in our HStack (excluding entries already shining through a live cutout).
-    var renderedRightBarPinnedEntries: [StatusEntry] {
-        let cutoutIDs = Set(activeRightBarCutouts.map(\.entryID))
-        return pinnedRightBarEntries.filter { !cutoutIDs.contains($0.id) }
-    }
 
     /// Deduplicated per-application unread list (sorted by unread count descending).
     var unreadApps: [(entry: StatusEntry, badge: NotificationBadge)] {
@@ -175,28 +147,24 @@ final class NotchIslandController {
     @ObservationIgnored private let statusService: any StatusEntryInteracting
     @ObservationIgnored private let persistence: any StatePersisting
     @ObservationIgnored private let badgeService: any NotificationBadgeReading
-    @ObservationIgnored private let systemStatusService: any SystemStatusMonitoring
+    @ObservationIgnored private let separatorService: any MenuBarSeparating
     @ObservationIgnored private let hudService: any SystemHUDIntercepting
     @ObservationIgnored private let fileShelfService: any FileShelfManaging
     @ObservationIgnored private let shortcutService: any GlobalShortcutMonitoring
-    @ObservationIgnored private let backdropService: any MenuBarBackdropSampling
     @ObservationIgnored private let loginItemService = LoginItemService()
 
     @ObservationIgnored private weak var islandPanel: NotchIslandPanel?
-    @ObservationIgnored private weak var rightBarPanel: RightStatusBarPanel?
-    @ObservationIgnored private weak var leftBackdropPanel: LeftBackdropPanel?
     @ObservationIgnored private weak var permissionWindow: PermissionOnboardingWindow?
 
     @ObservationIgnored private var discoveredEntries: [StatusEntry] = []
     @ObservationIgnored private var discoveryTask: Task<Void, Never>?
-    @ObservationIgnored private var backdropTask: Task<Void, Never>?
     @ObservationIgnored private var badgeMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var badgeRefreshTask: Task<Void, Never>?
-    @ObservationIgnored private var liveCutoutMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var fullscreenPeekTask: Task<Void, Never>?
     @ObservationIgnored private var hudDismissTask: Task<Void, Never>?
     @ObservationIgnored private var permissionPollTask: Task<Void, Never>?
     @ObservationIgnored private var entryActionTask: Task<Void, Never>?
+    @ObservationIgnored private var temporarySeparatorRestoreTask: Task<Void, Never>?
     @ObservationIgnored private var outsideClickMonitor: Any?
     @ObservationIgnored private var lastTriggeredEntryPID: pid_t?
     @ObservationIgnored private var ignoreOutsideClickUntil: ContinuousClock.Instant?
@@ -214,7 +182,6 @@ final class NotchIslandController {
         },
         onSpaceOrAppearanceChange: { [weak self] in
             self?.refreshActiveDisplayAndFullscreen()
-            self?.refreshBackdropAsync()
         }
     )
 
@@ -224,28 +191,21 @@ final class NotchIslandController {
         statusService: any StatusEntryInteracting,
         persistence: any StatePersisting,
         badgeService: any NotificationBadgeReading,
-        systemStatusService: any SystemStatusMonitoring,
+        separatorService: any MenuBarSeparating,
         hudService: any SystemHUDIntercepting,
         fileShelfService: any FileShelfManaging,
-        shortcutService: any GlobalShortcutMonitoring,
-        backdropService: any MenuBarBackdropSampling
+        shortcutService: any GlobalShortcutMonitoring
     ) {
         self.statusService = statusService
         self.persistence = persistence
         self.badgeService = badgeService
-        self.systemStatusService = systemStatusService
+        self.separatorService = separatorService
         self.hudService = hudService
         self.fileShelfService = fileShelfService
         self.shortcutService = shortcutService
-        self.backdropService = backdropService
 
         let loadedState = persistence.load()
         self.state = loadedState
-        self.systemStatus = systemStatusService.currentSnapshot()
-
-        let isDarkSystem = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        self.rightBarFallbackColor = isDarkSystem ? NSColor(white: 0.14, alpha: 1) : NSColor(white: 0.90, alpha: 1)
-        self.rightBarBackdropTone = isDarkSystem ? .darkBackdropLightInk : .lightBackdropDarkInk
 
         if let screen = NotchWindowLayout.activeScreen() {
             self.activeDisplay = NotchWindowLayout.geometry(for: screen)
@@ -265,30 +225,26 @@ final class NotchIslandController {
             return ShelfItem(fileURL: URL(fileURLWithPath: path), origin: .droppedFile, isPinned: true)
         }
 
-        systemStatusService.onUpdate = { [weak self] snapshot in self?.systemStatus = snapshot }
+        separatorService.onToggleArrangeMode = { [weak self] in self?.toggleArrangeMode() }
+        separatorService.onRequestContextMenu = { [weak self] in self?.makeQuickContextMenu() }
         hudService.onHUDEvent = { [weak self] event in self?.presentHUDEvent(event) }
         fileShelfService.onAutoCapturedFile = { [weak self] url in self?.handleAutoCapturedScreenshot(url) }
-        shortcutService.onToggleOverlayBypass = { [weak self] in self?.toggleOverlayBypass() }
+        shortcutService.onToggleOverlayBypass = { [weak self] in self?.toggleArrangeMode() }
     }
 
     func connect(
         islandPanel: NotchIslandPanel,
-        rightBarPanel: RightStatusBarPanel,
-        leftBackdropPanel: LeftBackdropPanel,
         permissionWindow: PermissionOnboardingWindow
     ) {
         self.islandPanel = islandPanel
-        self.rightBarPanel = rightBarPanel
-        self.leftBackdropPanel = leftBackdropPanel
         self.permissionWindow = permissionWindow
         syncWindows()
     }
 
     func start() {
         workspaceMonitor.start()
-        systemStatusService.start()
+        separatorService.start()
         shortcutService.start()
-        refreshBackdropAsync()
         refreshEntriesAsync(report: false)
         startBadgeMonitor()
         refreshActiveDisplayAndFullscreen(forceSync: true)
@@ -301,14 +257,13 @@ final class NotchIslandController {
 
     func handleScreenParametersChanged() {
         refreshActiveDisplayAndFullscreen(forceSync: true)
-        refreshBackdropAsync()
         refreshEntriesAsync(report: false)
     }
 
     func prepareToTerminate() async {
         isTerminating = true
         workspaceMonitor.stop()
-        systemStatusService.stop()
+        separatorService.stop()
         hudService.stop()
         fileShelfService.stop()
         shortcutService.stop()
@@ -316,8 +271,7 @@ final class NotchIslandController {
         stopOnboardingPermissionPolling()
         hudDismissTask?.cancel()
         fullscreenPeekTask?.cancel()
-        liveCutoutMonitorTask?.cancel()
-        backdropTask?.cancel()
+        temporarySeparatorRestoreTask?.cancel()
         discoveryTask?.cancel()
         badgeMonitorTask?.cancel()
         badgeRefreshTask?.cancel()
@@ -329,91 +283,73 @@ final class NotchIslandController {
         await statusService.waitForTemporaryRevealRestoration()
     }
 
-    // MARK: - Zero-Permission Wallpaper Backdrop & Right-Bar Cutout Tracking
+    // MARK: - Native Menu Bar Separator & Arrange Mode
 
-    func refreshBackdropAsync() {
-        guard !isTerminating else { return }
-        let geometry = activeDisplay
-        backdropTask?.cancel()
-        backdropTask = Task(priority: .utility) { [weak self, backdropService] in
-            let snapshot = await backdropService.sampleRightBarBackdrop(for: geometry)
-            guard !Task.isCancelled, let self else { return }
-            self.rightBarBackdropImage = snapshot.image
-            self.rightBarFallbackColor = snapshot.fallbackColor
-            self.rightBarBackdropTone = snapshot.tone
-            self.syncWindows()
+    func toggleArrangeMode() {
+        temporarySeparatorRestoreTask?.cancel()
+        temporarySeparatorRestoreTask = nil
+        isArrangeMode.toggle()
+        separatorService.setHidingLeftItems(!isArrangeMode)
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            self?.refreshEntriesAsync(report: false)
         }
     }
 
-    func updateRightBarClusterWidth(_ width: CGFloat) {
-        guard abs(width - rightBarClusterWidth) > 2 else { return }
-        rightBarClusterWidth = width
-        syncWindows()
+    func isEntryVisibleOnNativeRightBar(_ entry: StatusEntry) -> Bool {
+        guard !entry.isOccludedByNotch, entry.frame.y >= -4, entry.frame.y < activeDisplay.barHeight + 8 else {
+            return false
+        }
+        if let sepFrame = separatorService.currentSeparatorFrame() {
+            return entry.frame.x >= Double(sepFrame.maxX) - 6
+        }
+        return entry.frame.x >= activeDisplay.notchMaxX
     }
 
-    private func updateLiveCutoutGeometryMonitor() {
-        let livePins = pinnedLiveStripEntries
-        guard isAccessibilityTrusted, !livePins.isEmpty, !isOverlayBypassed, !isFullscreenHidden, !isTerminating else {
-            liveCutoutMonitorTask?.cancel()
-            liveCutoutMonitorTask = nil
-            return
-        }
-        guard liveCutoutMonitorTask == nil else { return }
-        liveCutoutMonitorTask = Task(priority: .utility) { [weak self, statusService] in
-            let clock = ContinuousClock()
-            while !Task.isCancelled, let self, !self.isTerminating {
-                do {
-                    try await clock.sleep(for: .seconds(3))
-                } catch {
-                    return
-                }
-                guard !Task.isCancelled, !self.isTerminating else { return }
-                let targets = self.pinnedLiveStripEntries
-                guard !targets.isEmpty else {
-                    self.liveCutoutMonitorTask = nil
-                    return
-                }
-                let updated = await statusService.refreshLiveEntryGeometry(targets)
-                guard !Task.isCancelled, !updated.isEmpty else { continue }
-                self.applyUpdatedEntryGeometry(updated)
+    /// Moves a Status Entry across our native Menu Bar Separator using Accessibility Cmd+Drag
+    /// so users can promote any icon/Live Strip onto the visible right bar or tuck it into the island.
+    func moveEntryAcrossSeparator(_ entry: StatusEntry, toVisibleRightBar: Bool) {
+        guard entryActionTask == nil else { return }
+        let wasHiding = !isArrangeMode
+        entryActionTask = Task { [weak self, statusService, separatorService] in
+            defer { self?.entryActionTask = nil }
+            if wasHiding {
+                separatorService.setHidingLeftItems(false)
+                try? await Task.sleep(for: .milliseconds(220))
             }
+            guard !Task.isCancelled, let self, let sepFrame = separatorService.currentSeparatorFrame() else {
+                if wasHiding { separatorService.setHidingLeftItems(true) }
+                return
+            }
+
+            let targetX: CGFloat = toVisibleRightBar
+                ? min(CGFloat(self.activeDisplay.screenFrame.x + self.activeDisplay.screenFrame.width) - 190, sepFrame.maxX + 18)
+                : max(CGFloat(self.activeDisplay.screenFrame.x) + 40, sepFrame.minX - 32)
+
+            _ = await statusService.moveEntry(entry, toTopBarX: targetX)
+            try? await Task.sleep(for: .milliseconds(160))
+
+            if wasHiding && !self.isArrangeMode {
+                separatorService.setHidingLeftItems(true)
+            }
+            try? await Task.sleep(for: .milliseconds(180))
+            self.refreshEntriesAsync(report: false)
         }
     }
 
-    private func applyUpdatedEntryGeometry(_ updated: [StatusEntry]) {
-        let byID = Dictionary(updated.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
-        var didChange = false
-        for i in discoveredEntries.indices {
-            if let replacement = byID[discoveredEntries[i].id], discoveredEntries[i] != replacement {
-                discoveredEntries[i] = replacement
-                didChange = true
-            }
-        }
-        if didChange {
-            visibleEntries = state.reconcile(discovered: discoveredEntries)
-            syncWindows()
-        }
+    func makeQuickContextMenu() -> NSMenu {
+        let target = SeparatorContextMenuTarget(controller: self)
+        let menu = target.makeMenu()
+        // Keep target alive for the duration of the synchronous menu popup.
+        objc_setAssociatedObject(menu, &SeparatorContextMenuTarget.associatedKey, target, .OBJC_ASSOCIATION_RETAIN)
+        return menu
     }
 
     // MARK: - Window & Event-Driven Display Coordination
 
     func syncWindows() {
         guard !isTerminating else { return }
-        let showBar = !isOverlayBypassed && !isFullscreenHidden
         let showIsland = !isFullscreenHidden || islandState.isExpanded || activeHUDEvent != nil
-
-        leftBackdropPanel?.update(
-            geometry: activeDisplay,
-            visible: showBar && state.showsLeftBezelBackdrop
-        )
-        rightBarPanel?.update(
-            geometry: activeDisplay,
-            backdropImage: rightBarBackdropImage,
-            fallbackColor: rightBarFallbackColor,
-            solidBlackMode: state.showsLeftBezelBackdrop,
-            cutouts: activeRightBarCutouts,
-            visible: showBar
-        )
         islandPanel?.update(
             geometry: activeDisplay,
             state: islandState,
@@ -432,7 +368,6 @@ final class NotchIslandController {
             if nextGeometry != activeDisplay {
                 activeDisplay = nextGeometry
                 needsSync = true
-                refreshBackdropAsync()
             }
         }
 
@@ -442,7 +377,6 @@ final class NotchIslandController {
         if nextFullscreenHidden != isFullscreenHidden {
             isFullscreenHidden = nextFullscreenHidden
             needsSync = true
-            updateLiveCutoutGeometryMonitor()
         }
 
         updateFullscreenPeekWatcher(active: menuHidden)
@@ -555,8 +489,6 @@ final class NotchIslandController {
     }
 
     func openOwningApplication(for entry: StatusEntry) {
-        // Resolve nested helper bundles (e.g. Lark Helper.app -> Lark.app) and use NSWorkspace.openApplication
-        // so closed or minimized main windows reopen cleanly just like clicking the Dock icon.
         if let appPath = entry.appBundlePath, FileManager.default.fileExists(atPath: appPath) {
             let appURL = URL(fileURLWithPath: appPath)
             let config = NSWorkspace.OpenConfiguration()
@@ -645,7 +577,6 @@ final class NotchIslandController {
         else { return }
         if let until = ignoreOutsideClickUntil, ContinuousClock.now < until { return }
         if let islandPanel, islandPanel.frame.contains(appKitPoint) { return }
-        if let rightBarPanel, rightBarPanel.frame.contains(appKitPoint) { return }
         if isClickOnMenuOrTriggeredPopover(appKitPoint: appKitPoint) { return }
         collapseNow()
     }
@@ -676,41 +607,6 @@ final class NotchIslandController {
         return false
     }
 
-    // MARK: - Right Bar System Actions
-
-    func handleSystemWidgetClick(_ widget: SystemWidgetKind, optionPressed: Bool) {
-        if optionPressed {
-            openSystemSettings(for: widget)
-            return
-        }
-        Task { [weak self, statusService] in
-            let ok = await statusService.triggerNativeSystemWidget(widget)
-            guard let self else { return }
-            if !ok {
-                self.openSystemSettings(for: widget)
-            }
-        }
-    }
-
-    private func openSystemSettings(for widget: SystemWidgetKind) {
-        let urlString: String? = switch widget {
-        case .wifi: "x-apple.systempreferences:com.apple.wifi-settings-extension"
-        case .battery: "x-apple.systempreferences:com.apple.Battery-Settings.extension"
-        case .inputSource: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension"
-        case .controlCenter: "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension"
-        case .clock: "x-apple.systempreferences:com.apple.Date-Time-Settings.extension"
-        }
-        if let urlString, let url = URL(string: urlString) {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    func toggleOverlayBypass() {
-        isOverlayBypassed.toggle()
-        syncWindows()
-        updateLiveCutoutGeometryMonitor()
-    }
-
     // MARK: - Settings & Accessibility-Only Permission Onboarding
 
     func toggleDrawerPinned() {
@@ -726,10 +622,6 @@ final class NotchIslandController {
     func openSettingsPanel() {
         isSettingsExpanded = true
         expand(to: .tray)
-    }
-
-    func toggleLeftBezelBackdrop() {
-        reconcile { $0.showsLeftBezelBackdrop.toggle() }
     }
 
     func toggleAutoCaptureScreenshots() {
@@ -846,6 +738,11 @@ final class NotchIslandController {
                     return nil
                 }
             }
+            // If this B-class popover item was pushed off-screen by our own separator, temporarily collapse
+            // the separator so the item opens its genuine native popover cleanly, then restore automatically.
+            if entry.isOccludedByNotch && !self.isArrangeMode && entry.frame.x < 0 {
+                return await self.triggerSeparatorHiddenPopover(for: entry)
+            }
             if entry.isOccludedByNotch {
                 return await self.statusService.triggerOccludedPopoverWithTempReveal(for: entry)
             }
@@ -853,25 +750,67 @@ final class NotchIslandController {
         }
     }
 
+    private func triggerSeparatorHiddenPopover(for entry: StatusEntry) async -> TriggerOutcome {
+        temporarySeparatorRestoreTask?.cancel()
+        separatorService.setHidingLeftItems(false)
+        try? await Task.sleep(for: .milliseconds(160))
+        guard !Task.isCancelled else {
+            if !isArrangeMode { separatorService.setHidingLeftItems(true) }
+            return .entryNotFound
+        }
+        let outcome = await statusService.triggerOccludedPopoverWithTempReveal(for: entry)
+        scheduleTemporarySeparatorRestore(forPID: entry.pid)
+        return outcome
+    }
+
+    private func scheduleTemporarySeparatorRestore(forPID pid: pid_t) {
+        temporarySeparatorRestoreTask?.cancel()
+        temporarySeparatorRestoreTask = Task { [weak self] in
+            let clock = ContinuousClock()
+            let started = clock.now
+            let deadline = started + .seconds(15)
+            var sawWindow = false
+            while !Task.isCancelled, let self, !self.isArrangeMode, clock.now < deadline {
+                do {
+                    try await clock.sleep(for: .milliseconds(350))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, !self.isArrangeMode else { return }
+                let hasPopover = Self.hasOnScreenPopoverWindow(pid: pid)
+                if hasPopover {
+                    sawWindow = true
+                } else if sawWindow || clock.now >= started + .milliseconds(1_200) {
+                    self.separatorService.setHidingLeftItems(true)
+                    self.temporarySeparatorRestoreTask = nil
+                    return
+                }
+            }
+            if let self, !self.isArrangeMode {
+                self.separatorService.setHidingLeftItems(true)
+            }
+            self?.temporarySeparatorRestoreTask = nil
+        }
+    }
+
+    private static func hasOnScreenPopoverWindow(pid: pid_t) -> Bool {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        return windows.contains { window in
+            guard window[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  let layer = window[kCGWindowLayer as String] as? Int, (1...102).contains(layer), layer != 25,
+                  let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
+                  (bounds["Width"] ?? 0) >= 24, (bounds["Height"] ?? 0) >= 20,
+                  (window[kCGWindowAlpha as String] as? Double ?? 1) > 0
+            else { return false }
+            return true
+        }
+    }
+
     func forwardRightClick(for entry: StatusEntry) {
         runEntryAction(for: entry, rightClick: true) { [statusService] in
             await statusService.triggerRightClickOnVisibleItem(for: entry)
         }
-    }
-
-    func toggleLiveStrip(for entry: StatusEntry) {
-        let next = !state.isLiveStrip(entry)
-        reconcile {
-            $0.setLiveStrip(next, for: entry)
-            // Enabling native passthrough live strip also pins it to the right bar so it shines through immediately.
-            if next && !$0.isPinnedToRightBar(entry.id) {
-                $0.togglePinnedToRightBar(entry.id)
-            }
-        }
-    }
-
-    func togglePinnedToRightBar(for entry: StatusEntry) {
-        reconcile { $0.togglePinnedToRightBar(entry.id) }
     }
 
     func toggleBadgeMuted(for entry: StatusEntry) {
@@ -929,7 +868,6 @@ final class NotchIslandController {
         }
         syncWindows()
         refreshBadgesAsync()
-        updateLiveCutoutGeometryMonitor()
     }
 
     private func runEntryAction(
@@ -1099,6 +1037,61 @@ final class NotchIslandController {
     func setShelfDragOutActive(_ active: Bool) {
         isShelfDragOutActive = active
     }
+}
+
+// MARK: - Separator Right-Click Quick Menu Target
+
+private final class SeparatorContextMenuTarget: NSObject {
+    nonisolated(unsafe) static var associatedKey: UInt8 = 0
+    private weak var controller: NotchIslandController?
+
+    init(controller: NotchIslandController) {
+        self.controller = controller
+    }
+
+    func makeMenu() -> NSMenu {
+        let menu = NSMenu()
+        guard let controller else { return menu }
+        menu.addItem(item("展开灵动岛", #selector(toggleIsland)))
+        let arrangeTitle = controller.isArrangeMode
+            ? "完成整理并收起隐藏图标 (⌥⌘B)"
+            : "整理右栏：临时展开全部图标 (⌥⌘B)"
+        menu.addItem(item(arrangeTitle, #selector(toggleArrange)))
+        menu.addItem(.separator())
+        menu.addItem(item("系统权限配置窗口…", #selector(openPermissions)))
+        menu.addItem(item("偏好设置…", #selector(openSettings)))
+
+        let hud = item("刘海音量/亮度 HUD 接管", #selector(toggleHUD))
+        hud.state = controller.state.isHUDInterceptionEnabled ? .on : .off
+        menu.addItem(hud)
+
+        let screenshots = item("最新截图自动入暂存架", #selector(toggleScreenshots))
+        screenshots.state = controller.state.autoCaptureScreenshots ? .on : .off
+        menu.addItem(screenshots)
+
+        let login = item("登录时启动", #selector(toggleLogin))
+        login.state = controller.isLaunchAtLoginEnabled ? .on : .off
+        menu.addItem(login)
+
+        menu.addItem(.separator())
+        menu.addItem(item("退出刘海灵动岛", #selector(quit)))
+        return menu
+    }
+
+    private func item(_ title: String, _ action: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        return item
+    }
+
+    @objc private func toggleIsland() { controller?.toggleExpanded() }
+    @objc private func toggleArrange() { controller?.toggleArrangeMode() }
+    @objc private func openPermissions() { controller?.presentPermissionOnboarding() }
+    @objc private func openSettings() { controller?.openSettingsPanel() }
+    @objc private func toggleHUD() { controller?.toggleHUDInterception() }
+    @objc private func toggleScreenshots() { controller?.toggleAutoCaptureScreenshots() }
+    @objc private func toggleLogin() { controller?.toggleLaunchAtLogin() }
+    @objc private func quit() { controller?.quitApp() }
 }
 
 // MARK: - Unread Bubble Compact Menu Delegate

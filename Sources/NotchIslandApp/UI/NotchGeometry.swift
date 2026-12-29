@@ -1,16 +1,12 @@
 import AppKit
 import NotchIslandDomain
+import SwiftUI
 
 enum NotchWindowLayout {
-    /// Level 23: strictly below macOS native menu bar text (level 24) and above desktop wallpaper.
-    static let leftBackdropLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) - 1)
-    /// Level 26: above macOS native status bar items (level 25), below NSMenu (level 101).
-    static let rightBarLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
-    /// Level 27: above the right status bar so Compact Activity wings and Expanded Drawer never clip.
+    /// Level 27: above native macOS status bar items (level 25) and below pop-up menus (level 101).
     static let islandLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
 
     static let expandedWidth: CGFloat = 468
-    static let settingsExpandedWidth: CGFloat = 520
     static let collapsedTopBuffer: CGFloat = 6
     static let drawerShadowSlack: CGFloat = 24
 
@@ -98,4 +94,8 @@ extension EntryRect {
     var cgRect: CGRect {
         CGRect(x: x, y: y, width: width, height: height)
     }
+}
+
+final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

@@ -2,21 +2,33 @@ import AppKit
 import NotchIslandDomain
 
 /// Platform boundary for asynchronous Accessibility discovery, in-place menu mirroring,
-/// notch-occluded popover reveal, and native macOS system status item triggers.
+/// hidden-popover reveal, and moving entries across the native Menu Bar Separator.
 protocol StatusEntryInteracting {
     func isAccessibilityTrusted(promptIfNeeded: Bool) -> Bool
     func discoverEntries() async -> [StatusEntry]
-    func refreshLiveEntryGeometry(_ entries: [StatusEntry]) async -> [StatusEntry]
     func icon(for entry: StatusEntry) -> NSImage
     func readMirroredMenu(for entry: StatusEntry) async -> [MirroredMenuNode]
     func pressMirroredMenuItem(for entry: StatusEntry, path: [Int]) async -> TriggerOutcome
     func triggerPrimaryAction(for entry: StatusEntry) async -> TriggerOutcome
     func triggerOccludedPopoverWithTempReveal(for entry: StatusEntry) async -> TriggerOutcome
     func triggerRightClickOnVisibleItem(for entry: StatusEntry) async -> TriggerOutcome
-    func triggerNativeSystemWidget(_ widget: SystemWidgetKind) async -> Bool
+    func moveEntry(_ entry: StatusEntry, toTopBarX targetX: CGFloat) async -> Bool
     func restoreTemporaryReveal()
     func waitForTemporaryRevealRestoration() async
     func quitOwningApp(for entry: StatusEntry) -> Bool
+}
+
+/// Manages the native macOS `NSStatusItem` invisible wide-spacer separator that hides icons
+/// to its left behind the notch (0% color mismatch, 0 Screen Recording, 0 purple dot).
+protocol MenuBarSeparating: AnyObject {
+    var isHidingLeftItems: Bool { get }
+    var onToggleArrangeMode: (@MainActor () -> Void)? { get set }
+    var onRequestContextMenu: (@MainActor () -> NSMenu?)? { get set }
+    func start()
+    func setHidingLeftItems(_ hiding: Bool)
+    /// Current screen-coordinate frame of the separator window (right edge marks the visible/hidden boundary).
+    func currentSeparatorFrame() -> CGRect?
+    func stop()
 }
 
 /// Persists `NotchIslandState` across launches.
@@ -28,14 +40,6 @@ protocol StatePersisting {
 /// Reads unread application badges from LaunchServices `StatusLabel`.
 protocol NotificationBadgeReading {
     func readBadges(for entries: [StatusEntry]) async -> [StatusEntryID: NotificationBadge]
-}
-
-/// Reads live macOS right-bar system metrics (Input Source, Wi-Fi, Battery, Clock).
-protocol SystemStatusMonitoring: AnyObject {
-    var onUpdate: (@MainActor (SystemStatusSnapshot) -> Void)? { get set }
-    func currentSnapshot() -> SystemStatusSnapshot
-    func start()
-    func stop()
 }
 
 /// Intercepts hardware media/brightness keys via `CGEventTap` to suppress native macOS OSDs
@@ -60,21 +64,9 @@ protocol FileShelfManaging: AnyObject {
     func stop()
 }
 
-/// Registers the global Overlay Bypass emergency shortcut (Option + Command + B).
+/// Registers the global Arrange Mode shortcut (Option + Command + B).
 protocol GlobalShortcutMonitoring: AnyObject {
     var onToggleOverlayBypass: (@MainActor () -> Void)? { get set }
     func start()
     func stop()
-}
-
-/// Captures an opaque, seamless backdrop matching the native macOS menu bar / wallpaper
-/// for the Rewritten Status Bar (zero native icon ghosting) and computes adaptive light/dark tone.
-struct MenuBarBackdropSnapshot {
-    let image: NSImage?
-    let fallbackColor: NSColor
-    let tone: MenuBarBackdropTone
-}
-
-protocol MenuBarBackdropSampling: AnyObject {
-    func sampleRightBarBackdrop(for geometry: ActiveDisplayGeometry) async -> MenuBarBackdropSnapshot
 }

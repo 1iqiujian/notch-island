@@ -23,60 +23,6 @@ public enum BuddingBubble: Equatable, Sendable {
     case unread(UnreadSummary)
 }
 
-/// Visual contrast tone computed from the sampled right status bar wallpaper backdrop.
-public enum MenuBarBackdropTone: Equatable, Sendable {
-    case lightBackdropDarkInk
-    case darkBackdropLightInk
-
-    public var isDarkBackdrop: Bool {
-        self == .darkBackdropLightInk
-    }
-
-    public static func fromLuminance(_ luminance: Double) -> Self {
-        luminance < 0.56 ? .darkBackdropLightInk : .lightBackdropDarkInk
-    }
-}
-
-/// A transparent, click-through cutout punched in the level-26 Rewritten Status Bar
-/// so an underlying Layer-25 third-party Live Strip shines through at native sharpness with zero Screen Recording.
-public struct RightBarCutout: Equatable, Sendable {
-    public let entryID: StatusEntryID
-    /// Horizontal range in RightStatusBarPanel local coordinates (`0 ... rightBarWidth`).
-    public let localMinX: Double
-    public let localWidth: Double
-
-    public var localMaxX: Double { localMinX + localWidth }
-
-    public init(entryID: StatusEntryID, localMinX: Double, localWidth: Double) {
-        self.entryID = entryID
-        self.localMinX = localMinX
-        self.localWidth = localWidth
-    }
-
-    /// Computes valid non-overlapping cutouts for pinned visible Live Strips that fit safely
-    /// between the physical notch right edge and the rewritten right-hand system cluster.
-    public static func compute(
-        pinnedLiveEntries: [StatusEntry],
-        geometry: ActiveDisplayGeometry,
-        reservedRightWidth: Double
-    ) -> [Self] {
-        let safeMaxLocalX = max(0, geometry.rightBarWidth - max(0, reservedRightWidth) - 6)
-        guard safeMaxLocalX >= 24 else { return [] }
-
-        var cutouts: [Self] = []
-        for entry in pinnedLiveEntries {
-            guard !entry.isOccludedByNotch, !entry.frame.isEmpty else { continue }
-            guard entry.frame.y >= -4 && entry.frame.y < geometry.barHeight + 8 else { continue }
-            let rawMinX = entry.frame.x - geometry.rightBarMinX
-            let rawMaxX = rawMinX + entry.frame.width
-            // Require the entire item to lie cleanly inside the open zone left of our rewritten system widgets.
-            guard rawMinX >= 0, rawMaxX <= safeMaxLocalX, entry.frame.width >= 16 else { continue }
-            cutouts.append(Self(entryID: entry.id, localMinX: rawMinX, localWidth: entry.frame.width))
-        }
-        return cutouts.sorted { $0.localMinX < $1.localMinX }
-    }
-}
-
 public enum DrawerTab: String, CaseIterable, Identifiable, Equatable, Sendable {
     case tray
     case shelf
@@ -163,49 +109,6 @@ public struct UnreadSummary: Equatable, Sendable {
 public enum CompactActivity: Equatable, Sendable {
     case hud(HUDEvent)
     case unread(UnreadSummary)
-}
-
-public enum SystemWidgetKind: String, CaseIterable, Equatable, Sendable {
-    case inputSource
-    case wifi
-    case battery
-    case controlCenter
-    case clock
-}
-
-public struct SystemStatusSnapshot: Equatable, Sendable {
-    public let inputSourceLabel: String
-    public let inputSourceID: String
-    public let isWiFiPoweredOn: Bool
-    public let isWiFiConnected: Bool
-    /// Normalized 0...3 bar count for connected Wi-Fi.
-    public let wifiSignalBars: Int
-    public let batteryPercentage: Int?
-    public let isBatteryCharging: Bool
-    public let isBatteryPluggedIn: Bool
-    public let clockText: String
-
-    public init(
-        inputSourceLabel: String = "En",
-        inputSourceID: String = "",
-        isWiFiPoweredOn: Bool = true,
-        isWiFiConnected: Bool = false,
-        wifiSignalBars: Int = 3,
-        batteryPercentage: Int? = nil,
-        isBatteryCharging: Bool = false,
-        isBatteryPluggedIn: Bool = false,
-        clockText: String = ""
-    ) {
-        self.inputSourceLabel = inputSourceLabel
-        self.inputSourceID = inputSourceID
-        self.isWiFiPoweredOn = isWiFiPoweredOn
-        self.isWiFiConnected = isWiFiConnected
-        self.wifiSignalBars = min(max(wifiSignalBars, 0), 3)
-        self.batteryPercentage = batteryPercentage
-        self.isBatteryCharging = isBatteryCharging
-        self.isBatteryPluggedIn = isBatteryPluggedIn
-        self.clockText = clockText
-    }
 }
 
 public enum ShelfItemOrigin: String, Codable, Equatable, Sendable {

@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by ADR-0007
 ---
 
 # Zero Screen Recording via Native Passthrough Cutouts for Right-Bar Live Strips

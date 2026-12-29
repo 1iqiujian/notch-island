@@ -42,24 +42,25 @@ struct TrayTabView: View {
         }
     }
 
-    /// Top compact strip mirroring the icons currently visible on the native macOS right menu bar.
-    /// Drag any icon up into this strip to teleport it onto the right bar (0 flicker, works even behind the notch);
-    /// drag icons within this strip to reorder them on the top bar; drag down into the lower area to hide them.
+    /// Top compact strip representing the icons/live strips pinned to the native macOS right menu bar.
+    /// Drag icons in/out or reorder freely with live sibling-shifting animation; commit multi-step edits with「应用」.
     private var rightBarDropZone: some View {
-        let rightEntries = controller.rightBarEntries
+        let rightEntries = controller.displayedRightBarEntries
+        let hasDraftEdits = controller.hasPendingRightBarEdits
+
         return HStack(spacing: 6) {
-            Text("顶栏")
+            Text("常驻右栏")
                 .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(isRightBarTargeted ? Color.accentColor : Color.white.opacity(0.42))
-                .padding(.horizontal, 6)
+                .foregroundStyle(isRightBarTargeted || hasDraftEdits ? Color.accentColor : Color.white.opacity(0.45))
+                .padding(.horizontal, 6.5)
                 .padding(.vertical, 2.5)
                 .background(
-                    (isRightBarTargeted ? Color.accentColor.opacity(0.18) : Color.white.opacity(0.06)),
+                    (isRightBarTargeted || hasDraftEdits ? Color.accentColor.opacity(0.18) : Color.white.opacity(0.06)),
                     in: .capsule
                 )
 
             if rightEntries.isEmpty {
-                Text("将图标拖到此处常驻顶栏右侧")
+                Text("拖图标到此处常驻右栏")
                     .font(.system(size: 10.5))
                     .foregroundStyle(Color.white.opacity(isRightBarTargeted ? 0.72 : 0.34))
                     .lineLimit(1)
@@ -71,14 +72,53 @@ struct TrayTabView: View {
                             UnifiedStatusSlotCell(entry: entry, isOnRightBar: true, controller: controller)
                         }
                     }
+                    .animation(
+                        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                            ? nil
+                            : .spring(response: 0.25, dampingFraction: 0.78),
+                        value: rightEntries.map(\.id)
+                    )
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if controller.isMovingTopBarEntry {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(.white.opacity(0.75))
+                HStack(spacing: 4) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.white.opacity(0.75))
+                    Text("应用中")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+            } else if hasDraftEdits {
+                HStack(spacing: 4) {
+                    Button("取消") {
+                        let motion: Animation? = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                            ? nil
+                            : .spring(response: 0.25, dampingFraction: 0.82)
+                        withAnimation(motion) {
+                            controller.cancelRightBarEdits()
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.white.opacity(0.10), in: .capsule)
+
+                    Button("应用") {
+                        controller.applyRightBarEdits()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.accentColor.opacity(0.85), in: .capsule)
+                }
+                .transition(.scale(scale: 0.88).combined(with: .opacity))
             }
         }
         .padding(.horizontal, 8)
@@ -90,8 +130,10 @@ struct TrayTabView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(
-                    isRightBarTargeted ? Color.accentColor.opacity(0.72) : Color.white.opacity(0.08),
-                    lineWidth: isRightBarTargeted ? 1.2 : 0.6
+                    isRightBarTargeted || hasDraftEdits
+                        ? Color.accentColor.opacity(isRightBarTargeted ? 0.78 : 0.45)
+                        : Color.white.opacity(0.08),
+                    lineWidth: isRightBarTargeted ? 1.2 : 0.75
                 )
         )
         .padding(.horizontal, 20)
@@ -141,10 +183,10 @@ struct TrayTabView: View {
     }
 
     private var islandTrayZone: some View {
-        let tuckedEntries = controller.islandOnlyEntries
+        let tuckedEntries = controller.displayedIslandEntries
         return ScrollView {
             if tuckedEntries.isEmpty {
-                Text("将顶栏图标拖到此处收进灵动岛")
+                Text("拖回此处从右栏收进灵动岛")
                     .font(.system(size: 11))
                     .foregroundStyle(Color.white.opacity(isIslandZoneTargeted ? 0.72 : 0.36))
                     .frame(maxWidth: .infinity, minHeight: Self.slotHeight)
@@ -159,6 +201,12 @@ struct TrayTabView: View {
                         UnifiedStatusSlotCell(entry: entry, isOnRightBar: false, controller: controller)
                     }
                 }
+                .animation(
+                    NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                        ? nil
+                        : .spring(response: 0.25, dampingFraction: 0.78),
+                    value: tuckedEntries.map(\.id)
+                )
                 .padding(.horizontal, 20)
                 .padding(.vertical, 4)
             }
@@ -365,7 +413,10 @@ private struct UnifiedStatusSlotCell: View {
     @State private var isRightBarCellTargeted = false
 
     var body: some View {
-        let badge = controller.notificationBadge(for: entry)
+        // Items already pinned to the native right bar display their own macOS badge natively;
+        // only show unread badges on icons tucked inside Notch Island.
+        let badge = isOnRightBar ? .none : controller.notificationBadge(for: entry)
+        let isBeingDragged = controller.activeDraggedEntryID == entry.id
         let cellHeight: CGFloat = isOnRightBar ? 30 : TrayTabView.slotHeight
 
         AnchoredStatusEntryButton(entry: entry, controller: controller) {
@@ -376,7 +427,7 @@ private struct UnifiedStatusSlotCell: View {
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
                         .frame(width: isOnRightBar ? 21 : 24, height: isOnRightBar ? 21 : 24)
-                        .scaleEffect(isHovered ? 1.09 : 1.0)
+                        .scaleEffect(isHovered && !isBeingDragged ? 1.09 : 1.0)
                         .animation(.spring(response: 0.22, dampingFraction: 0.65), value: isHovered)
 
                     if let text = entry.badgeText, !text.isEmpty {
@@ -403,15 +454,25 @@ private struct UnifiedStatusSlotCell: View {
                 }
             }
             .frame(height: cellHeight)
+            .opacity(isBeingDragged ? 0.28 : 1.0)
             .background(
-                (isRightBarCellTargeted ? Color.accentColor.opacity(0.24) : (isHovered ? Color.white.opacity(0.14) : Color.clear)),
+                (isBeingDragged
+                    ? Color.accentColor.opacity(0.18)
+                    : (isRightBarCellTargeted ? Color.accentColor.opacity(0.22) : (isHovered ? Color.white.opacity(0.14) : Color.clear))),
                 in: .rect(cornerRadius: 8)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        isBeingDragged ? Color.accentColor.opacity(0.65) : Color.clear,
+                        style: StrokeStyle(lineWidth: 1, dash: [3, 2])
+                    )
             )
             .contentShape(.rect(cornerRadius: 8))
         }
         .onHover { isHovered = $0 }
         .onDrag {
-            controller.beginGridDrag(entry.id, fromRightBar: isOnRightBar)
+            controller.beginTrayDrag(entry.id)
             return IslandGridReorderDropDelegate.provider(for: entry.id)
         }
         .onDrop(
@@ -427,7 +488,7 @@ private struct UnifiedStatusSlotCell: View {
     }
 }
 
-// MARK: - Smooth Cross-Zone & Reorder Drop Delegates
+// MARK: - Smooth Live-Shifting Cross-Zone & Reorder Drop Delegates
 
 private struct AnyTrayDropDelegate: DropDelegate {
     private let base: any DropDelegate
@@ -451,8 +512,13 @@ private struct RightBarZoneDropDelegate: DropDelegate {
     }
 
     func dropEntered(info: DropInfo) {
-        if validateDrop(info: info) {
-            isTargeted = true
+        guard validateDrop(info: info) else { return }
+        isTargeted = true
+        let motion: Animation? = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            ? nil
+            : .spring(response: 0.25, dampingFraction: 0.78)
+        withAnimation(motion) {
+            controller.moveTrayDragToRightBar(at: targetEntryID)
         }
     }
 
@@ -467,7 +533,8 @@ private struct RightBarZoneDropDelegate: DropDelegate {
     func performDrop(info: DropInfo) -> Bool {
         isTargeted = false
         guard validateDrop(info: info) else { return false }
-        return controller.performDropOntoRightBar(onto: targetEntryID)
+        controller.finishTrayDrag()
+        return true
     }
 }
 
@@ -490,10 +557,12 @@ private struct IslandGridReorderDropDelegate: DropDelegate {
     }
 
     func dropEntered(info: DropInfo) {
-        guard validateDrop(info: info), !controller.isDraggingFromRightBar else { return }
-        let motion: Animation? = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .snappy(duration: 0.2)
+        guard validateDrop(info: info) else { return }
+        let motion: Animation? = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            ? nil
+            : .spring(response: 0.25, dampingFraction: 0.78)
         withAnimation(motion) {
-            controller.moveGridDrag(to: destination)
+            controller.moveTrayDragToIsland(at: destination)
         }
     }
 
@@ -501,15 +570,10 @@ private struct IslandGridReorderDropDelegate: DropDelegate {
         DropProposal(operation: validateDrop(info: info) ? .move : .forbidden)
     }
 
-    func dropExited(info: DropInfo) {
-        if !controller.isDraggingFromRightBar {
-            controller.persistGridDrag()
-        }
-    }
-
     func performDrop(info: DropInfo) -> Bool {
         guard validateDrop(info: info) else { return false }
-        return controller.performDropOntoIslandZone()
+        controller.finishTrayDrag()
+        return true
     }
 }
 
@@ -522,8 +586,13 @@ private struct IslandGridContainerDropDelegate: DropDelegate {
     }
 
     func dropEntered(info: DropInfo) {
-        if validateDrop(info: info), controller.isDraggingFromRightBar {
-            isTargeted = true
+        guard validateDrop(info: info) else { return }
+        isTargeted = true
+        let motion: Animation? = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            ? nil
+            : .spring(response: 0.25, dampingFraction: 0.78)
+        withAnimation(motion) {
+            controller.moveTrayDragToIsland(at: nil)
         }
     }
 
@@ -538,7 +607,8 @@ private struct IslandGridContainerDropDelegate: DropDelegate {
     func performDrop(info: DropInfo) -> Bool {
         isTargeted = false
         guard validateDrop(info: info) else { return false }
-        return controller.performDropOntoIslandZone()
+        controller.finishTrayDrag()
+        return true
     }
 }
 

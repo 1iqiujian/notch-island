@@ -24,11 +24,14 @@ final class NotchIslandController {
     private(set) var isMovingTopBarEntry = false
     private(set) var pendingRelaunchHint: (entry: StatusEntry, message: String)?
     private(set) var activeHUDEvent: HUDEvent?
+    private(set) var draftRightBarIDs: [StatusEntryID]?
+    private(set) var draftIslandIDs: [StatusEntryID]?
+    private(set) var activeDraggedEntryID: StatusEntryID?
 
     // MARK: - Derived Properties
 
-    /// Third-party status entries currently visible on the native macOS right menu bar (left-to-right).
-    var rightBarEntries: [StatusEntry] {
+    /// Third-party status entries currently live on the native macOS right menu bar (left-to-right).
+    var liveRightBarEntries: [StatusEntry] {
         visibleEntries
             .filter { isEntryVisibleOnNativeRightBar($0) }
             .sorted { lhs, rhs in
@@ -40,20 +43,52 @@ final class NotchIslandController {
     }
 
     /// Third-party status entries currently tucked inside Notch Island (preserving custom drawer order).
-    var islandOnlyEntries: [StatusEntry] {
+    var liveIslandEntries: [StatusEntry] {
         visibleEntries.filter { !isEntryVisibleOnNativeRightBar($0) }
     }
 
-    var isDraggingFromRightBar: Bool {
-        draggedFromRightBar
+    /// Entries rendered in the top「常驻右栏」strip (reflects in-progress draft edits smoothly before confirmation).
+    var displayedRightBarEntries: [StatusEntry] {
+        guard let draft = draftRightBarIDs else { return liveRightBarEntries }
+        let byID = Dictionary(uniqueKeysWithValues: visibleEntries.map { ($0.id, $0) })
+        return draft.compactMap { byID[$0] }
     }
 
-    /// Deduplicated per-application unread list (sorted by unread count descending).
+    /// Entries rendered in the lower「灵动岛」grid (reflects in-progress draft edits smoothly before confirmation).
+    var displayedIslandEntries: [StatusEntry] {
+        guard let draftIsland = draftIslandIDs else { return liveIslandEntries }
+        let byID = Dictionary(uniqueKeysWithValues: visibleEntries.map { ($0.id, $0) })
+        let inRight = Set(draftRightBarIDs ?? [])
+        var seen = Set<StatusEntryID>()
+        var result: [StatusEntry] = []
+        for id in draftIsland where !inRight.contains(id) {
+            if let entry = byID[id], seen.insert(id).inserted {
+                result.append(entry)
+            }
+        }
+        // Append any newly discovered tucked entry that arrived mid-edit.
+        for entry in visibleEntries where !inRight.contains(entry.id) && seen.insert(entry.id).inserted {
+            result.append(entry)
+        }
+        return result
+    }
+
+    /// True whenever the user has staged additions, removals, or reordering in「常驻右栏」awaiting confirmation.
+    var hasPendingRightBarEdits: Bool {
+        guard let draft = draftRightBarIDs else { return false }
+        let liveIDs = liveRightBarEntries.map(\.id)
+        let validDraft = draft.filter { id in visibleEntries.contains(where: { $0.id == id }) }
+        return validDraft != liveIDs
+    }
+
+    /// Deduplicated per-application unread list for **tucked/hidden** apps ONLY.
+    /// Apps already visible on the native right bar display their own macOS badge natively, so we never duplicate them.
     var unreadApps: [(entry: StatusEntry, badge: NotificationBadge)] {
         var seenApps: Set<String> = []
         var list: [(entry: StatusEntry, badge: NotificationBadge)] = []
 
         for entry in visibleEntries {
+            guard !isEntryVisibleOnNativeRightBar(entry) else { continue }
             guard !state.isBadgeMuted(entry.id) else { continue }
             guard let badge = entryBadges[entry.id], badge != .none else { continue }
             let dedupKey = entry.appBundlePath ?? entry.bundleIdentifier ?? entry.id.rawValue
@@ -103,7 +138,7 @@ final class NotchIslandController {
     }
 
     var isGridDragging: Bool {
-        draggedEntryID != nil
+        activeDraggedEntryID != nil
     }
 
     var preferredDrawerWidth: CGFloat {
@@ -126,7 +161,7 @@ final class NotchIslandController {
             } else {
                 let topZoneHeight: CGFloat = 44
                 let hintHeight: CGFloat = pendingRelaunchHint == nil ? 0 : 32
-                let rows = estimatedUnifiedTrayRows(for: islandOnlyEntries)
+                let rows = estimatedUnifiedTrayRows(for: displayedIslandEntries)
                 let visibleRows = min(4, max(1, rows))
                 let gridHeight = CGFloat(visibleRows) * TrayTabView.slotHeight
                     + CGFloat(visibleRows - 1) * TrayTabView.verticalSpacing
@@ -197,9 +232,6 @@ final class NotchIslandController {
     @ObservationIgnored private var lastTriggeredEntryPID: pid_t?
     @ObservationIgnored private var ignoreOutsideClickUntil: ContinuousClock.Instant?
     @ObservationIgnored private var mirroredMenu: NSMenu?
-    @ObservationIgnored private var draggedEntryID: StatusEntryID?
-    @ObservationIgnored private var draggedFromRightBar = false
-    @ObservationIgnored private var needsReorderSave = false
     @ObservationIgnored private var isShelfDragOutActive = false
     @ObservationIgnored private var isTerminating = false
 
@@ -341,13 +373,26 @@ final class NotchIslandController {
         return entry.frame.x >= activeDisplay.notchMaxX
     }
 
-    /// Teleports a Status Entry across our native Menu Bar Separator using ControlCenter-targeted
-    /// events (zero separator flicker, works even for icons squeezed behind the hardware notch).
-    func moveEntryAcrossSeparator(_ entry: StatusEntry, toVisibleRightBar: Bool) {
-        guard entryActionTask == nil else { return }
+    /// Applies all staged「常驻右栏」additions, removals, and left-to-right ordering in ONE smooth batch.
+    func applyRightBarEdits() {
+        guard entryActionTask == nil, let desiredRightIDs = draftRightBarIDs else { return }
         dismissRelaunchHint()
+
+        // Persist any custom drawer order edits from the tucked section right away.
+        if let desiredIsland = draftIslandIDs {
+            persistCustomIslandOrder(desiredIsland)
+        }
+
+        let liveRight = liveRightBarEntries
+        let liveRightSet = Set(liveRight.map(\.id))
+        let desiredRightSet = Set(desiredRightIDs)
+        let byID = Dictionary(uniqueKeysWithValues: visibleEntries.map { ($0.id, $0) })
+
+        let toHide = liveRight.filter { !desiredRightSet.contains($0.id) }
+        let toShow = desiredRightIDs.filter { !liveRightSet.contains($0) }.compactMap { byID[$0] }
+
         isMovingTopBarEntry = true
-        ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(600)
+        ignoreOutsideClickUntil = ContinuousClock.now + .seconds(2)
         let sepFrame = separatorService.currentSeparatorFrame()
         let rightBarMinX = CGFloat(activeDisplay.notchMaxX)
         let screenWidth = CGFloat(activeDisplay.screenFrame.width)
@@ -360,46 +405,80 @@ final class NotchIslandController {
                 self?.entryActionTask = nil
                 self?.ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(250)
             }
-            let outcome = await statusService.teleportEntryAcrossSeparator(
-                entry,
-                toVisibleRightBar: toVisibleRightBar,
-                separatorFrame: sepFrame,
-                rightBarMinX: rightBarMinX,
-                screenWidth: screenWidth
-            )
-            guard !Task.isCancelled, let self else { return }
-            if outcome == .scheduledPreferredPositionOnRelaunch {
-                self.showRelaunchHint(
-                    for: entry,
-                    message: "「\(entry.appName)」被系统顶栏上限卸载，已设为右栏优先"
+
+            // 1. Hide removed entries first to free horizontal space on the visible right bar.
+            for entry in toHide {
+                guard !Task.isCancelled else { return }
+                _ = await statusService.teleportEntryAcrossSeparator(
+                    entry,
+                    toVisibleRightBar: false,
+                    separatorFrame: sepFrame,
+                    rightBarMinX: rightBarMinX,
+                    screenWidth: screenWidth
                 )
             }
+
+            // 2. Promote newly added entries onto the visible right bar.
+            var relaunchScheduled: [StatusEntry] = []
+            for entry in toShow {
+                guard !Task.isCancelled else { return }
+                let outcome = await statusService.teleportEntryAcrossSeparator(
+                    entry,
+                    toVisibleRightBar: true,
+                    separatorFrame: sepFrame,
+                    rightBarMinX: rightBarMinX,
+                    screenWidth: screenWidth
+                )
+                if outcome == .scheduledPreferredPositionOnRelaunch {
+                    relaunchScheduled.append(entry)
+                }
+            }
+
+            // 3. Reconcile exact left-to-right order using minimal weighted LIS-anchored moves.
+            let midDiscovery = await statusService.discoverEntries()
+            guard !Task.isCancelled, let self else { return }
+            let freshByID = Dictionary(uniqueKeysWithValues: midDiscovery.map { ($0.id, $0) })
+            let liveMountedDesired = desiredRightIDs
+                .compactMap { freshByID[$0] }
+                .filter { !$0.isOccludedByNotch && $0.frame.y >= -4 && $0.frame.y < 60 }
+            let currentOrder = liveMountedDesired
+                .sorted { $0.frame.x < $1.frame.x }
+                .map(\.id)
+            let widths = Dictionary(uniqueKeysWithValues: liveMountedDesired.map { ($0.id, $0.frame.width) })
+            let steps = RightBarOrderPlanner.planMoves(
+                currentOrder: currentOrder,
+                desiredOrder: desiredRightIDs,
+                widths: widths
+            )
+            for step in steps {
+                guard !Task.isCancelled else { return }
+                guard let source = freshByID[step.sourceID], let anchor = freshByID[step.anchorID] else { continue }
+                _ = await statusService.teleportEntry(source, relativeTo: anchor, placeRight: step.placeRight)
+            }
+
             try? await Task.sleep(for: .milliseconds(160))
-            self.refreshEntriesAsync(report: false)
+            let finalDiscovery = await statusService.discoverEntries()
+            guard !Task.isCancelled else { return }
+            self.draftRightBarIDs = nil
+            self.draftIslandIDs = nil
+            self.discoveredEntries = finalDiscovery
+            self.reconcile()
+
+            if let firstRelaunch = relaunchScheduled.first {
+                let names = relaunchScheduled.map(\.appName).joined(separator: "、")
+                self.showRelaunchHint(
+                    for: firstRelaunch,
+                    message: "「\(names)」被系统顶栏上限卸载，已设为右栏优先"
+                )
+            }
         }
     }
 
-    func reorderRightBarEntry(sourceID: StatusEntryID, onto targetID: StatusEntryID) {
-        guard sourceID != targetID, entryActionTask == nil else { return }
-        guard let source = visibleEntries.first(where: { $0.id == sourceID }),
-              let target = visibleEntries.first(where: { $0.id == targetID })
-        else { return }
-        let placeRight = source.frame.x < target.frame.x
-        isMovingTopBarEntry = true
-        ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(600)
-
-        entryActionTask = Task { [weak self, statusService] in
-            self?.islandPanel?.setTemporarilyClickThrough(true)
-            defer {
-                self?.islandPanel?.setTemporarilyClickThrough(false)
-                self?.isMovingTopBarEntry = false
-                self?.entryActionTask = nil
-                self?.ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(250)
-            }
-            _ = await statusService.teleportEntry(source, relativeTo: target, placeRight: placeRight)
-            try? await Task.sleep(for: .milliseconds(160))
-            self?.refreshEntriesAsync(report: false)
-        }
+    func cancelRightBarEdits() {
+        activeDraggedEntryID = nil
+        draftRightBarIDs = nil
+        draftIslandIDs = nil
+        syncWindows()
     }
 
     func showRelaunchHint(for entry: StatusEntry, message: String) {
@@ -545,7 +624,9 @@ final class NotchIslandController {
         stopOutsideClickMonitor()
         mirroredMenu?.cancelTracking()
         statusService.restoreTemporaryReveal()
-        finishGridDrag()
+        activeDraggedEntryID = nil
+        draftRightBarIDs = nil
+        draftIslandIDs = nil
         islandState = .collapsed
         syncWindows()
     }
@@ -680,11 +761,12 @@ final class NotchIslandController {
     }
 
     private func handleGlobalMouseDown(at appKitPoint: NSPoint) {
-        if isGridDragging {
-            finishGridDrag()
+        if activeDraggedEntryID != nil {
+            finishTrayDrag()
         }
         guard islandState.isExpanded,
               !state.isDrawerPinned,
+              !hasPendingRightBarEdits,
               mirroredMenu == nil,
               entryActionTask == nil,
               !isShelfDragOutActive
@@ -948,65 +1030,109 @@ final class NotchIslandController {
         _ = statusService.quitOwningApp(for: entry)
     }
 
-    func beginGridDrag(_ id: StatusEntryID, fromRightBar: Bool = false) {
-        draggedEntryID = id
-        draggedFromRightBar = fromRightBar
-        needsReorderSave = false
-    }
-
-    func moveGridDrag(to destinationID: StatusEntryID) {
-        guard !draggedFromRightBar, let sourceID = draggedEntryID, sourceID != destinationID else { return }
-        var next = state
-        next.moveEntry(fromID: sourceID, toID: destinationID)
-        guard next.orderedIDs != state.orderedIDs else { return }
-        state = next
-        visibleEntries = state.reconcile(discovered: discoveredEntries)
-        needsReorderSave = true
-    }
-
-    func performDropOntoRightBar(onto targetID: StatusEntryID? = nil) -> Bool {
-        guard let sourceID = draggedEntryID,
-              let sourceEntry = visibleEntries.first(where: { $0.id == sourceID })
-        else {
-            finishGridDrag()
-            return false
+    func beginTrayDrag(_ id: StatusEntryID) {
+        activeDraggedEntryID = id
+        if draftRightBarIDs == nil {
+            draftRightBarIDs = liveRightBarEntries.map(\.id)
+            draftIslandIDs = liveIslandEntries.map(\.id)
         }
-        let wasRightBar = draggedFromRightBar
-        finishGridDrag()
-        if wasRightBar {
-            if let targetID, targetID != sourceID {
-                reorderRightBarEntry(sourceID: sourceID, onto: targetID)
+    }
+
+    func moveTrayDragToRightBar(at targetID: StatusEntryID?) {
+        guard let sourceID = activeDraggedEntryID else { return }
+        if draftRightBarIDs == nil {
+            draftRightBarIDs = liveRightBarEntries.map(\.id)
+            draftIslandIDs = liveIslandEntries.map(\.id)
+        }
+        var right = draftRightBarIDs ?? []
+        var island = draftIslandIDs ?? []
+
+        if let existingIslandIndex = island.firstIndex(of: sourceID) {
+            island.remove(at: existingIslandIndex)
+        }
+
+        if let targetID {
+            guard targetID != sourceID, let targetIndex = right.firstIndex(of: targetID) else { return }
+            if let existingRightIndex = right.firstIndex(of: sourceID) {
+                guard existingRightIndex != targetIndex else { return }
+                right.remove(at: existingRightIndex)
+                right.insert(sourceID, at: targetIndex)
+            } else {
+                right.insert(sourceID, at: targetIndex)
             }
         } else {
-            moveEntryAcrossSeparator(sourceEntry, toVisibleRightBar: true)
+            // Only append when entering「常驻右栏」from「灵动岛」; ignore container gaps while already reordering inside the strip.
+            guard !right.contains(sourceID) else { return }
+            right.append(sourceID)
         }
-        return true
+
+        draftRightBarIDs = right
+        draftIslandIDs = island
+        syncWindows()
     }
 
-    func performDropOntoIslandZone() -> Bool {
-        guard let sourceID = draggedEntryID else {
-            finishGridDrag()
-            return false
+    func moveTrayDragToIsland(at targetID: StatusEntryID?) {
+        guard let sourceID = activeDraggedEntryID else { return }
+        if draftRightBarIDs == nil {
+            draftRightBarIDs = liveRightBarEntries.map(\.id)
+            draftIslandIDs = liveIslandEntries.map(\.id)
         }
-        let wasRightBar = draggedFromRightBar
-        let sourceEntry = visibleEntries.first(where: { $0.id == sourceID })
-        finishGridDrag()
-        if wasRightBar, let sourceEntry {
-            moveEntryAcrossSeparator(sourceEntry, toVisibleRightBar: false)
+        var right = draftRightBarIDs ?? []
+        var island = draftIslandIDs ?? []
+
+        let cameFromRightBar: Bool
+        if let existingRightIndex = right.firstIndex(of: sourceID) {
+            right.remove(at: existingRightIndex)
+            cameFromRightBar = true
+        } else {
+            cameFromRightBar = false
         }
-        return true
+
+        if let targetID {
+            guard targetID != sourceID, let targetIndex = island.firstIndex(of: targetID) else { return }
+            if let existingIslandIndex = island.firstIndex(of: sourceID) {
+                guard existingIslandIndex != targetIndex else { return }
+                island.remove(at: existingIslandIndex)
+                island.insert(sourceID, at: targetIndex)
+            } else {
+                island.insert(sourceID, at: targetIndex)
+            }
+        } else {
+            if cameFromRightBar {
+                island.insert(sourceID, at: 0)
+            } else if !island.contains(sourceID) {
+                island.append(sourceID)
+            }
+        }
+
+        draftRightBarIDs = right
+        draftIslandIDs = island
+        syncWindows()
     }
 
-    func persistGridDrag() {
-        guard needsReorderSave else { return }
-        needsReorderSave = false
-        persistence.save(state)
+    func finishTrayDrag() {
+        activeDraggedEntryID = nil
+        if !hasPendingRightBarEdits {
+            if let desiredIsland = draftIslandIDs {
+                persistCustomIslandOrder(desiredIsland)
+            }
+            draftRightBarIDs = nil
+            draftIslandIDs = nil
+            syncWindows()
+        }
     }
 
-    func finishGridDrag() {
-        persistGridDrag()
-        draggedEntryID = nil
-        draggedFromRightBar = false
+    private func persistCustomIslandOrder(_ islandOrder: [StatusEntryID]) {
+        guard !islandOrder.isEmpty else { return }
+        var next = state
+        let islandSet = Set(islandOrder)
+        let others = next.orderedIDs.filter { !islandSet.contains($0) }
+        next.orderedIDs = islandOrder + others
+        if next.orderedIDs != state.orderedIDs {
+            state = next
+            visibleEntries = state.reconcile(discovered: discoveredEntries)
+            persistence.save(next)
+        }
     }
 
     private func reconcile(_ mutate: ((inout NotchIslandState) -> Void)? = nil) {

@@ -40,6 +40,7 @@ final class LiquidNotchCanvasView: NSView {
 
     private var baseNotchWidth: CGFloat = 185
     private var baseBarHeight: CGFloat = 33
+    private var notchCenterInCanvasX: CGFloat = 0
     private var hasPhysicalNotch = true
     private var isExpanded = false
     private var expandedWidth: CGFloat = NotchWindowLayout.expandedWidth
@@ -47,6 +48,20 @@ final class LiquidNotchCanvasView: NSView {
     private var hasActiveBubble = false
     private var targetBubbleWidth: CGFloat = 58
     private var isDragHovering = false
+
+    var onAnimationSettled: (() -> Void)?
+
+    var isAnimating: Bool {
+        displayLink.map { !$0.isPaused } ?? false
+    }
+
+    var isExpandedVisualState: Bool {
+        isExpanded || heightSpring.value > Double(baseBarHeight) + 12
+    }
+
+    var isShowingBubbleVisualState: Bool {
+        hasActiveBubble || bubbleAppearSpring.value > 0.02
+    }
 
     private var isHoveringNotch = false
     private var isPressingNotch = false
@@ -152,6 +167,7 @@ final class LiquidNotchCanvasView: NSView {
 
     func syncState(
         geometry: ActiveDisplayGeometry,
+        windowMinX: CGFloat,
         expanded: Bool,
         drawerWidth: CGFloat,
         drawerHeight: CGFloat,
@@ -166,6 +182,7 @@ final class LiquidNotchCanvasView: NSView {
 
         baseNotchWidth = nextNotchW
         baseBarHeight = nextBarH
+        notchCenterInCanvasX = CGFloat(geometry.notchMidX) - windowMinX
         hasPhysicalNotch = geometry.hasPhysicalNotch
         expandedWidth = drawerWidth
         expandedHeight = drawerHeight
@@ -349,6 +366,7 @@ final class LiquidNotchCanvasView: NSView {
         if !active {
             link.isPaused = true
             updateTrackingArea()
+            onAnimationSettled?()
         }
     }
 
@@ -360,7 +378,8 @@ final class LiquidNotchCanvasView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        let centerX = bounds.midX + CGFloat(jellyOffsetXSpring.value)
+        let anchorCenterX = notchCenterInCanvasX > 0 ? notchCenterInCanvasX : bounds.midX
+        let centerX = anchorCenterX + CGFloat(jellyOffsetXSpring.value)
         let bodyW = max(baseNotchWidth, CGFloat(widthSpring.value))
         let bodyH = max(baseBarHeight, CGFloat(heightSpring.value + jellyDepthSpring.value))
         let topR = CGFloat(max(4, topRadiusSpring.value))
@@ -459,7 +478,7 @@ final class LiquidNotchCanvasView: NSView {
         if expandProgress > 0.01 || isExpanded {
             drawerHost.isHidden = false
             let hostFrame = CGRect(
-                x: bounds.midX - expandedWidth * 0.5,
+                x: anchorCenterX - expandedWidth * 0.5,
                 y: 0,
                 width: expandedWidth,
                 height: expandedHeight
@@ -497,7 +516,7 @@ final class LiquidNotchCanvasView: NSView {
         } else {
             dragStripView.isHidden = false
             let sensorRect = CGRect(
-                x: bounds.midX - (collapsedBaseWidth + 24) * 0.5,
+                x: anchorCenterX - (collapsedBaseWidth + 24) * 0.5,
                 y: 0,
                 width: collapsedBaseWidth + 24,
                 height: baseBarHeight + 6
@@ -645,8 +664,9 @@ final class LiquidNotchCanvasView: NSView {
         isHoveringNotch = inNotch
 
         if inNotch {
+            let anchorCenterX = notchCenterInCanvasX > 0 ? notchCenterInCanvasX : bounds.midX
             let halfW = max(1, baseNotchWidth * 0.5)
-            pointerOffsetNormalizedX = min(max(Double((local.x - bounds.midX) / halfW), -1.2), 1.2)
+            pointerOffsetNormalizedX = min(max(Double((local.x - anchorCenterX) / halfW), -1.2), 1.2)
             pointerDepthNormalizedY = min(max(Double(local.y / (baseBarHeight + 10)), 0), 1)
         } else {
             pointerOffsetNormalizedX = 0

@@ -160,6 +160,29 @@ struct NotchIslandSpecsRunner {
                   > (MotionCurves.metaballNeckHalfHeight(gap: 5, bubbleHeight: 26) ?? 0)
                   && MotionCurves.metaballNeckHalfHeight(gap: 9, bubbleHeight: 26) == nil)
 
+        // Weighted LIS minimal right-bar reorder planner specs
+        let statsID = StatusEntryID(bundleIdentifier: "eu.exelban.Stats", appName: "Stats", axIdentifier: "", itemIndex: 0)
+        check("Order planner emits zero steps when already aligned",
+              RightBarOrderPlanner.planMoves(
+                  currentOrder: [alpha.id, bravo.id, statsID],
+                  desiredOrder: [alpha.id, bravo.id, statsID],
+                  widths: [alpha.id: 36, bravo.id: 36, statsID: 200]
+              ).isEmpty)
+        let swapWideSteps = RightBarOrderPlanner.planMoves(
+            currentOrder: [alpha.id, statsID],
+            desiredOrder: [statsID, alpha.id],
+            widths: [alpha.id: 36, statsID: 200]
+        )
+        check("Order planner keeps wider Live Strip anchored and moves narrow icon around it",
+              swapWideSteps == [RightBarReorderStep(sourceID: alpha.id, anchorID: statsID, placeRight: true)])
+        let threeItemSteps = RightBarOrderPlanner.planMoves(
+            currentOrder: [charlie.id, alpha.id, statsID],
+            desiredOrder: [alpha.id, statsID, charlie.id],
+            widths: [charlie.id: 36, alpha.id: 36, statsID: 200]
+        )
+        check("Order planner moves only out-of-order item in three-item permutation",
+              threeItemSteps == [RightBarReorderStep(sourceID: charlie.id, anchorID: statsID, placeRight: true)])
+
         print("NotchIslandSpecs: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

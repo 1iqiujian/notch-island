@@ -82,8 +82,24 @@ final class AccessibilityStatusService: StatusEntryInteracting {
         await AccessibilityWorker.rightClick(for: entry, displays: DisplayGeometry.current())
     }
 
-    func moveEntry(_ entry: StatusEntry, toTopBarX targetX: CGFloat) async -> Bool {
-        await AccessibilityWorker.moveEntry(entry, toTopBarX: targetX)
+    func teleportEntryAcrossSeparator(
+        _ entry: StatusEntry,
+        toVisibleRightBar: Bool,
+        separatorFrame: CGRect?,
+        rightBarMinX: CGFloat,
+        screenWidth: CGFloat
+    ) async -> MenuBarMoveOutcome {
+        await AccessibilityWorker.teleportEntryAcrossSeparator(
+            entry,
+            toVisibleRightBar: toVisibleRightBar,
+            separatorFrame: separatorFrame,
+            rightBarMinX: rightBarMinX,
+            screenWidth: screenWidth
+        )
+    }
+
+    func teleportEntry(_ source: StatusEntry, relativeTo target: StatusEntry, placeRight: Bool) async -> Bool {
+        await AccessibilityWorker.teleportEntry(source, relativeTo: target, placeRight: placeRight)
     }
 
     func triggerOccludedPopoverWithTempReveal(for entry: StatusEntry) async -> TriggerOutcome {
@@ -337,16 +353,235 @@ private nonisolated enum AccessibilityWorker {
         return result == .success ? .triggered : .actionFailed(code: result.rawValue)
     }
 
+    private struct MenuBarWindowRecord: Sendable {
+        let wid: Int64
+        let ownerPID: pid_t
+        let rect: CGRect
+        let isOnScreen: Bool
+    }
+
     @concurrent
-    static func moveEntry(_ entry: StatusEntry, toTopBarX targetX: CGFloat) async -> Bool {
+    static func teleportEntryAcrossSeparator(
+        _ entry: StatusEntry,
+        toVisibleRightBar: Bool,
+        separatorFrame: CGRect?,
+        rightBarMinX: CGFloat,
+        screenWidth: CGFloat
+    ) async -> MenuBarMoveOutcome {
+        guard AXIsProcessTrusted(), !Task.isCancelled else { return .failed }
+        guard let current = currentFrame(for: entry) else { return .failed }
+
+        // Items unmounted by macOS 26 ControlCenter capacity limit sit off-bar (y >= 60, typically y = 981)
+        // with no layer-25 window. Update their NSStatusItem Preferred Position so next relaunch puts them on the right bar.
+        if current.y < -4 || current.y >= 60 {
+            guard toVisibleRightBar else { return .moved }
+            let sepRightX = separatorFrame?.maxX ?? max(rightBarMinX + 40, screenWidth - 480)
+            let desiredOffset = max(210.0, min(460.0, Double(screenWidth - sepRightX) - 34.0))
+            return writePreferredPosition(desiredOffset, for: entry) ? .scheduledPreferredPositionOnRelaunch : .failed
+        }
+
+        let records = menuBarWindowRecords()
+        guard let sourceWin = matchingMenuBarWindow(nearMidX: current.center.x, in: records) else {
+            return .failed
+        }
+
+        let sepWin = separatorWindow(hint: separatorFrame, in: records)
+        let sepRightX = sepWin?.rect.maxX ?? separatorFrame?.maxX ?? rightBarMinX
+
+        if toVisibleRightBar {
+            if current.x >= Double(sepRightX) - 8 && current.x >= Double(rightBarMinX) - 4 {
+                return .moved
+            }
+            // Pick visible on-screen items to the right of our separator (leftmost first, excluding clock).
+            let visibleRightTargets = records
+                .filter { $0.isOnScreen && $0.wid != sourceWin.wid && $0.wid != sepWin?.wid && $0.rect.minX >= sepRightX - 8 }
+                .sorted { $0.rect.minX < $1.rect.minX }
+
+            guard !visibleRightTargets.isEmpty else { return .failed }
+
+            for targetWin in visibleRightTargets.prefix(2) {
+                let destPt = CGPoint(x: targetWin.rect.minX + 4, y: targetWin.rect.midY)
+                await performScrombleTeleport(
+                    source: sourceWin,
+                    target: targetWin,
+                    destPoint: destPt,
+                    warpCursor: true
+                )
+                if let after = currentFrame(for: entry),
+                   after.y >= -4, after.y < 60,
+                   after.x >= Double(rightBarMinX) - 12
+                {
+                    return .moved
+                }
+            }
+            return .failed
+        } else {
+            if current.x < 0 || current.x < Double(sepRightX) - 20 {
+                return .moved
+            }
+            let targetWin: MenuBarWindowRecord?
+            if let sepWin {
+                // Prefer the rightmost hidden neighbor already sitting left of our separator;
+                // otherwise target the left edge of the separator itself.
+                let hiddenLeftNeighbor = records
+                    .filter { $0.wid != sourceWin.wid && $0.wid != sepWin.wid && $0.rect.maxX <= sepWin.rect.minX + 16 }
+                    .sorted { $0.rect.maxX > $1.rect.maxX }
+                    .first
+                targetWin = hiddenLeftNeighbor ?? sepWin
+            } else {
+                targetWin = records
+                    .filter { !$0.isOnScreen && $0.wid != sourceWin.wid && $0.rect.minX < 0 }
+                    .sorted { $0.rect.maxX > $1.rect.maxX }
+                    .first
+            }
+
+            guard let targetWin else { return .failed }
+            // Never warp cursor for off-screen targets: CGWarpMouseCursorPosition clamps under the Apple Menu.
+            let destPt = CGPoint(x: targetWin.rect.minX + 4, y: targetWin.rect.midY)
+            await performScrombleTeleport(
+                source: sourceWin,
+                target: targetWin,
+                destPoint: destPt,
+                warpCursor: targetWin.isOnScreen
+            )
+            if let after = currentFrame(for: entry), after.x < 0 || after.x < Double(sepRightX) - 10 {
+                return .moved
+            }
+            return .failed
+        }
+    }
+
+    @concurrent
+    static func teleportEntry(_ source: StatusEntry, relativeTo target: StatusEntry, placeRight: Bool) async -> Bool {
         guard AXIsProcessTrusted(), !Task.isCancelled else { return false }
-        guard let current = currentFrame(for: entry),
-              current.y >= -2, current.y < 60, current.x >= 0,
-              let cursor = CGEvent(source: nil)?.location
+        guard let sourceFrame = currentFrame(for: source),
+              let targetFrame = currentFrame(for: target),
+              sourceFrame.y >= -4, sourceFrame.y < 60,
+              targetFrame.y >= -4, targetFrame.y < 60
         else { return false }
-        guard drag(from: current.center, to: CGPoint(x: targetX, y: current.center.y)) else { return false }
+
+        let records = menuBarWindowRecords()
+        guard let sourceWin = matchingMenuBarWindow(nearMidX: sourceFrame.center.x, in: records),
+              let targetWin = matchingMenuBarWindow(nearMidX: targetFrame.center.x, in: records),
+              sourceWin.wid != targetWin.wid
+        else { return false }
+
+        let destX = placeRight ? targetWin.rect.maxX - 4 : targetWin.rect.minX + 4
+        let destPt = CGPoint(x: destX, y: targetWin.rect.midY)
+        await performScrombleTeleport(
+            source: sourceWin,
+            target: targetWin,
+            destPoint: destPt,
+            warpCursor: targetWin.isOnScreen
+        )
+        return true
+    }
+
+    /// Dual-delivered Command+Click teleport verified on macOS 26.5.2 Tahoe:
+    /// stamps `windowID` (0x33), `mouseEventWindowUnderMousePointer`, and `eventTargetUnixProcessID`
+    /// and posts to both `.cgSessionEventTap` and the ControlCenter host PID, enabling zero-flicker
+    /// relocation even from under the hardware notch or behind our off-screen wide separator.
+    private static func performScrombleTeleport(
+        source: MenuBarWindowRecord,
+        target: MenuBarWindowRecord,
+        destPoint: CGPoint,
+        warpCursor: Bool
+    ) async {
+        let savedCursor = warpCursor ? CGEvent(source: nil)?.location : nil
+        guard let eventSource = CGEventSource(stateID: .combinedSessionState) else { return }
+        eventSource.localEventsSuppressionInterval = 0
+        let permitAll: CGEventFilterMask = [.permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents]
+        eventSource.setLocalEventsFilterDuringSuppressionState(permitAll, state: .eventSuppressionStateRemoteMouseDrag)
+        eventSource.setLocalEventsFilterDuringSuppressionState(permitAll, state: .eventSuppressionStateSuppressionInterval)
+
+        func scromble(type: CGEventType, flags: CGEventFlags, wid: Int64) {
+            guard let event = CGEvent(
+                mouseEventSource: eventSource,
+                mouseType: type,
+                mouseCursorPosition: destPoint,
+                mouseButton: .left
+            ) else { return }
+            event.flags = flags
+            event.setIntegerValueField(.eventSourceUserData, value: 0x4E49)
+            event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(source.ownerPID))
+            if let windowIDField = CGEventField(rawValue: 0x33) {
+                event.setIntegerValueField(windowIDField, value: wid)
+            }
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: wid)
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: wid)
+            if type == .leftMouseDown {
+                event.setIntegerValueField(.mouseEventClickState, value: 1)
+            }
+            event.post(tap: .cgSessionEventTap)
+            Thread.sleep(forTimeInterval: 0.015)
+            event.postToPid(source.ownerPID)
+        }
+
+        if warpCursor {
+            CGWarpMouseCursorPosition(destPoint)
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+
+        scromble(type: .leftMouseDown, flags: .maskCommand, wid: source.wid)
+        try? await Task.sleep(for: .milliseconds(115))
+        scromble(type: .leftMouseUp, flags: [], wid: target.wid)
+        try? await Task.sleep(for: .milliseconds(25))
+        scromble(type: .leftMouseUp, flags: [], wid: target.wid)
+
+        if let savedCursor {
+            CGWarpMouseCursorPosition(savedCursor)
+        }
         await settleDrag()
-        moveCursor(to: cursor)
+    }
+
+    private static func menuBarWindowRecords() -> [MenuBarWindowRecord] {
+        let windows = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+        return windows.compactMap { w in
+            guard (w[kCGWindowLayer as String] as? Int) == 25,
+                  let pid = w[kCGWindowOwnerPID as String] as? pid_t,
+                  let wid = w[kCGWindowNumber as String] as? Int64,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+                  let x = b["X"], let y = b["Y"], let width = b["Width"], let height = b["Height"],
+                  y >= -4, y < 60, width >= 10, height >= 16, height <= 46
+            else { return nil }
+            let onScreen = w[kCGWindowIsOnscreen as String] as? Bool ?? false
+            return MenuBarWindowRecord(
+                wid: wid,
+                ownerPID: pid,
+                rect: CGRect(x: x, y: y, width: width, height: height),
+                isOnScreen: onScreen
+            )
+        }
+    }
+
+    private static func matchingMenuBarWindow(nearMidX targetMidX: CGFloat, in records: [MenuBarWindowRecord]) -> MenuBarWindowRecord? {
+        records
+            .filter { $0.rect.width < 1000 && abs($0.rect.midX - targetMidX) <= 10 }
+            .min { abs($0.rect.midX - targetMidX) < abs($1.rect.midX - targetMidX) }
+    }
+
+    private static func separatorWindow(hint: CGRect?, in records: [MenuBarWindowRecord]) -> MenuBarWindowRecord? {
+        if let wide = records.first(where: { $0.rect.width > 1000 }) {
+            return wide
+        }
+        guard let hint else { return nil }
+        return records
+            .filter { abs($0.rect.maxX - hint.maxX) <= 10 }
+            .min { abs($0.rect.maxX - hint.maxX) < abs($1.rect.maxX - hint.maxX) }
+    }
+
+    private static func writePreferredPosition(_ offset: Double, for entry: StatusEntry) -> Bool {
+        guard let bundleID = entry.bundleIdentifier, !bundleID.isEmpty,
+              let defaults = UserDefaults(suiteName: bundleID)
+        else { return false }
+        let existingKeys = defaults.dictionaryRepresentation().keys.filter {
+            $0.hasPrefix("NSStatusItem Preferred Position ")
+        }
+        let targetKeys = existingKeys.isEmpty ? ["NSStatusItem Preferred Position Item-0"] : Array(existingKeys)
+        for key in targetKeys {
+            defaults.set(offset, forKey: key)
+        }
+        defaults.synchronize()
         return true
     }
 

@@ -55,8 +55,26 @@ final class MenuBarSeparatorService: NSObject, MenuBarSeparating {
     }
 
     func currentSeparatorFrame() -> CGRect? {
-        guard let windowFrame = statusItem?.button?.window?.frame, !windowFrame.isEmpty else { return nil }
-        return windowFrame
+        if let windowFrame = statusItem?.button?.window?.frame, !windowFrame.isEmpty {
+            let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+            return CGRect(
+                x: windowFrame.minX,
+                y: primaryHeight - windowFrame.maxY,
+                width: windowFrame.width,
+                height: windowFrame.height
+            )
+        }
+        // Fallback when macOS 26 ControlCenter hosts an off-screen wide separator window.
+        let windows = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+        for w in windows {
+            guard (w[kCGWindowLayer as String] as? Int) == 25,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+                  let x = b["X"], let y = b["Y"], let width = b["Width"], let height = b["Height"],
+                  width > 1000, y < 60
+            else { continue }
+            return CGRect(x: x, y: y, width: width, height: height)
+        }
+        return nil
     }
 
     func stop() {

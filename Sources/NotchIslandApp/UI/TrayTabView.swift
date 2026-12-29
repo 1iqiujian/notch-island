@@ -12,6 +12,8 @@ struct TrayTabView: View {
     static let verticalSpacing: CGFloat = 6
 
     let controller: NotchIslandController
+    @State private var isRightBarTargeted = false
+    @State private var isIslandZoneTargeted = false
 
     var body: some View {
         if controller.isSettingsExpanded {
@@ -21,23 +23,165 @@ struct TrayTabView: View {
         } else if controller.visibleEntries.isEmpty {
             emptyStateView
         } else {
-            ScrollView {
+            VStack(spacing: 6) {
+                rightBarDropZone
+
+                if let hint = controller.pendingRelaunchHint {
+                    relaunchHintBanner(message: hint.message)
+                }
+
+                islandTrayZone
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .onChange(of: controller.isGridDragging) { _, dragging in
+                if !dragging {
+                    isRightBarTargeted = false
+                    isIslandZoneTargeted = false
+                }
+            }
+        }
+    }
+
+    /// Top compact strip mirroring the icons currently visible on the native macOS right menu bar.
+    /// Drag any icon up into this strip to teleport it onto the right bar (0 flicker, works even behind the notch);
+    /// drag icons within this strip to reorder them on the top bar; drag down into the lower area to hide them.
+    private var rightBarDropZone: some View {
+        let rightEntries = controller.rightBarEntries
+        return HStack(spacing: 6) {
+            Text("顶栏")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(isRightBarTargeted ? Color.accentColor : Color.white.opacity(0.42))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(
+                    (isRightBarTargeted ? Color.accentColor.opacity(0.18) : Color.white.opacity(0.06)),
+                    in: .capsule
+                )
+
+            if rightEntries.isEmpty {
+                Text("将图标拖到此处常驻顶栏右侧")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Color.white.opacity(isRightBarTargeted ? 0.72 : 0.34))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(rightEntries) { entry in
+                            UnifiedStatusSlotCell(entry: entry, isOnRightBar: true, controller: controller)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if controller.isMovingTopBarEntry {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(.white.opacity(0.75))
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 38)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(isRightBarTargeted ? Color.accentColor.opacity(0.14) : Color.white.opacity(0.055))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(
+                    isRightBarTargeted ? Color.accentColor.opacity(0.72) : Color.white.opacity(0.08),
+                    lineWidth: isRightBarTargeted ? 1.2 : 0.6
+                )
+        )
+        .padding(.horizontal, 20)
+        .onDrop(
+            of: [.plainText],
+            delegate: RightBarZoneDropDelegate(
+                targetEntryID: nil,
+                controller: controller,
+                isTargeted: $isRightBarTargeted
+            )
+        )
+    }
+
+    private func relaunchHintBanner(message: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "arrow.clockwise.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.white.opacity(0.84))
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            Button("重启生效") {
+                controller.relaunchAppForPendingHint()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(Color.accentColor.opacity(0.55), in: .capsule)
+
+            Button {
+                controller.dismissRelaunchHint()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 26)
+        .background(Color.orange.opacity(0.14), in: .rect(cornerRadius: 8))
+        .padding(.horizontal, 20)
+    }
+
+    private var islandTrayZone: some View {
+        let tuckedEntries = controller.islandOnlyEntries
+        return ScrollView {
+            if tuckedEntries.isEmpty {
+                Text("将顶栏图标拖到此处收进灵动岛")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.white.opacity(isIslandZoneTargeted ? 0.72 : 0.36))
+                    .frame(maxWidth: .infinity, minHeight: Self.slotHeight)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 4)
+            } else {
                 StatusItemFlowLayout(
                     horizontalSpacing: Self.horizontalSpacing,
                     verticalSpacing: Self.verticalSpacing
                 ) {
-                    ForEach(controller.visibleEntries) { entry in
-                        UnifiedStatusSlotCell(entry: entry, controller: controller)
+                    ForEach(tuckedEntries) { entry in
+                        UnifiedStatusSlotCell(entry: entry, isOnRightBar: false, controller: controller)
                     }
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 4)
-                .onDrop(of: [.plainText], delegate: IslandGridContainerDropDelegate(controller: controller))
             }
-            .defaultScrollAnchor(.top)
-            .scrollBounceBehavior(.basedOnSize)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
+        .defaultScrollAnchor(.top)
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(
+                    isIslandZoneTargeted ? Color.accentColor.opacity(0.55) : Color.clear,
+                    lineWidth: 1
+                )
+                .padding(.horizontal, 16)
+                .allowsHitTesting(false)
+        )
+        .onDrop(
+            of: [.plainText],
+            delegate: IslandGridContainerDropDelegate(
+                controller: controller,
+                isTargeted: $isIslandZoneTargeted
+            )
+        )
     }
 
     private var missingAccessibilityHintView: some View {
@@ -215,11 +359,14 @@ struct StatusItemFlowLayout: Layout {
 
 private struct UnifiedStatusSlotCell: View {
     let entry: StatusEntry
+    let isOnRightBar: Bool
     let controller: NotchIslandController
     @State private var isHovered = false
+    @State private var isRightBarCellTargeted = false
 
     var body: some View {
         let badge = controller.notificationBadge(for: entry)
+        let cellHeight: CGFloat = isOnRightBar ? 30 : TrayTabView.slotHeight
 
         AnchoredStatusEntryButton(entry: entry, controller: controller) {
             ZStack {
@@ -228,19 +375,19 @@ private struct UnifiedStatusSlotCell: View {
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
-                        .frame(width: 24, height: 24)
+                        .frame(width: isOnRightBar ? 21 : 24, height: isOnRightBar ? 21 : 24)
                         .scaleEffect(isHovered ? 1.09 : 1.0)
                         .animation(.spring(response: 0.22, dampingFraction: 0.65), value: isHovered)
 
                     if let text = entry.badgeText, !text.isEmpty {
                         Text(text)
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: isOnRightBar ? 10 : 10.5, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.86))
                             .lineLimit(1)
                     }
                 }
-                .padding(.horizontal, entry.badgeText == nil ? 0 : 7)
-                .frame(minWidth: TrayTabView.slotHeight)
+                .padding(.horizontal, entry.badgeText == nil ? 0 : 6)
+                .frame(minWidth: cellHeight)
 
                 if let text = badge.displayText {
                     Text(text.isEmpty ? " " : text)
@@ -255,20 +402,74 @@ private struct UnifiedStatusSlotCell: View {
                         .padding(.trailing, 1)
                 }
             }
-            .frame(height: TrayTabView.slotHeight)
-            .background(isHovered ? Color.white.opacity(0.14) : Color.clear, in: .rect(cornerRadius: 9))
-            .contentShape(.rect(cornerRadius: 9))
+            .frame(height: cellHeight)
+            .background(
+                (isRightBarCellTargeted ? Color.accentColor.opacity(0.24) : (isHovered ? Color.white.opacity(0.14) : Color.clear)),
+                in: .rect(cornerRadius: 8)
+            )
+            .contentShape(.rect(cornerRadius: 8))
         }
         .onHover { isHovered = $0 }
         .onDrag {
-            controller.beginGridDrag(entry.id)
+            controller.beginGridDrag(entry.id, fromRightBar: isOnRightBar)
             return IslandGridReorderDropDelegate.provider(for: entry.id)
         }
-        .onDrop(of: [.plainText], delegate: IslandGridReorderDropDelegate(destination: entry.id, controller: controller))
+        .onDrop(
+            of: [.plainText],
+            delegate: isOnRightBar
+                ? AnyTrayDropDelegate(RightBarZoneDropDelegate(
+                    targetEntryID: entry.id,
+                    controller: controller,
+                    isTargeted: $isRightBarCellTargeted
+                ))
+                : AnyTrayDropDelegate(IslandGridReorderDropDelegate(destination: entry.id, controller: controller))
+        )
     }
 }
 
-// MARK: - Smooth Move-Only Reorder Drop Delegates
+// MARK: - Smooth Cross-Zone & Reorder Drop Delegates
+
+private struct AnyTrayDropDelegate: DropDelegate {
+    private let base: any DropDelegate
+
+    init(_ base: any DropDelegate) { self.base = base }
+
+    func validateDrop(info: DropInfo) -> Bool { base.validateDrop(info: info) }
+    func dropEntered(info: DropInfo) { base.dropEntered(info: info) }
+    func dropUpdated(info: DropInfo) -> DropProposal? { base.dropUpdated(info: info) }
+    func dropExited(info: DropInfo) { base.dropExited(info: info) }
+    func performDrop(info: DropInfo) -> Bool { base.performDrop(info: info) }
+}
+
+private struct RightBarZoneDropDelegate: DropDelegate {
+    let targetEntryID: StatusEntryID?
+    let controller: NotchIslandController
+    @Binding var isTargeted: Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        controller.isGridDragging && info.hasItemsConforming(to: [.plainText])
+    }
+
+    func dropEntered(info: DropInfo) {
+        if validateDrop(info: info) {
+            isTargeted = true
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: validateDrop(info: info) ? .move : .forbidden)
+    }
+
+    func dropExited(info: DropInfo) {
+        isTargeted = false
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        guard validateDrop(info: info) else { return false }
+        return controller.performDropOntoRightBar(onto: targetEntryID)
+    }
+}
 
 private struct IslandGridReorderDropDelegate: DropDelegate {
     let destination: StatusEntryID
@@ -289,7 +490,7 @@ private struct IslandGridReorderDropDelegate: DropDelegate {
     }
 
     func dropEntered(info: DropInfo) {
-        guard validateDrop(info: info) else { return }
+        guard validateDrop(info: info), !controller.isDraggingFromRightBar else { return }
         let motion: Animation? = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .snappy(duration: 0.2)
         withAnimation(motion) {
             controller.moveGridDrag(to: destination)
@@ -301,31 +502,43 @@ private struct IslandGridReorderDropDelegate: DropDelegate {
     }
 
     func dropExited(info: DropInfo) {
-        controller.persistGridDrag()
+        if !controller.isDraggingFromRightBar {
+            controller.persistGridDrag()
+        }
     }
 
     func performDrop(info: DropInfo) -> Bool {
         guard validateDrop(info: info) else { return false }
-        controller.finishGridDrag()
-        return true
+        return controller.performDropOntoIslandZone()
     }
 }
 
 private struct IslandGridContainerDropDelegate: DropDelegate {
     let controller: NotchIslandController
+    @Binding var isTargeted: Bool
 
     func validateDrop(info: DropInfo) -> Bool {
         controller.isGridDragging && info.hasItemsConforming(to: [.plainText])
+    }
+
+    func dropEntered(info: DropInfo) {
+        if validateDrop(info: info), controller.isDraggingFromRightBar {
+            isTargeted = true
+        }
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
         DropProposal(operation: validateDrop(info: info) ? .move : .forbidden)
     }
 
+    func dropExited(info: DropInfo) {
+        isTargeted = false
+    }
+
     func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
         guard validateDrop(info: info) else { return false }
-        controller.finishGridDrag()
-        return true
+        return controller.performDropOntoIslandZone()
     }
 }
 
@@ -408,11 +621,6 @@ private final class StatusEntryMenuTarget: NSView {
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let controller else { return nil }
         let menu = NSMenu()
-        let isOnRightBar = controller.isEntryVisibleOnNativeRightBar(entry)
-        menu.addItem(command(
-            isOnRightBar ? "收进灵动岛（移至隔板左侧隐藏）" : "显示到顶栏右侧（移至隔板右侧）",
-            #selector(toggleRightBarVisibility)
-        ))
         let isMuted = controller.state.isBadgeMuted(entry.id)
         menu.addItem(command(isMuted ? "恢复此应用红点通知" : "忽略此应用红点通知", #selector(toggleBadgeMuted)))
         menu.addItem(command("在抽屉中隐藏此图标", #selector(hideEntry)))
@@ -430,11 +638,6 @@ private final class StatusEntryMenuTarget: NSView {
         return item
     }
 
-    @objc private func toggleRightBarVisibility() {
-        guard let controller else { return }
-        let currentlyVisible = controller.isEntryVisibleOnNativeRightBar(entry)
-        controller.moveEntryAcrossSeparator(entry, toVisibleRightBar: !currentlyVisible)
-    }
     @objc private func toggleBadgeMuted() { controller?.toggleBadgeMuted(for: entry) }
     @objc private func hideEntry() { controller?.hideEntry(entry) }
     @objc private func forwardRightClick() { controller?.forwardRightClick(for: entry) }

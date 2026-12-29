@@ -21,9 +21,32 @@ final class NotchIslandController {
     private(set) var isArrangeMode = false
     private(set) var isFullscreenHidden = false
     private(set) var isDragHoveringNotch = false
+    private(set) var isMovingTopBarEntry = false
+    private(set) var pendingRelaunchHint: (entry: StatusEntry, message: String)?
     private(set) var activeHUDEvent: HUDEvent?
 
     // MARK: - Derived Properties
+
+    /// Third-party status entries currently visible on the native macOS right menu bar (left-to-right).
+    var rightBarEntries: [StatusEntry] {
+        visibleEntries
+            .filter { isEntryVisibleOnNativeRightBar($0) }
+            .sorted { lhs, rhs in
+                if abs(lhs.frame.x - rhs.frame.x) > 1 {
+                    return lhs.frame.x < rhs.frame.x
+                }
+                return lhs.appName.localizedStandardCompare(rhs.appName) == .orderedAscending
+            }
+    }
+
+    /// Third-party status entries currently tucked inside Notch Island (preserving custom drawer order).
+    var islandOnlyEntries: [StatusEntry] {
+        visibleEntries.filter { !isEntryVisibleOnNativeRightBar($0) }
+    }
+
+    var isDraggingFromRightBar: Bool {
+        draggedFromRightBar
+    }
 
     /// Deduplicated per-application unread list (sorted by unread count descending).
     var unreadApps: [(entry: StatusEntry, badge: NotificationBadge)] {
@@ -101,11 +124,14 @@ final class NotchIslandController {
             } else if visibleEntries.isEmpty {
                 bodyHeight = 48
             } else {
-                let rows = estimatedUnifiedTrayRows()
+                let topZoneHeight: CGFloat = 44
+                let hintHeight: CGFloat = pendingRelaunchHint == nil ? 0 : 32
+                let rows = estimatedUnifiedTrayRows(for: islandOnlyEntries)
                 let visibleRows = min(4, max(1, rows))
-                bodyHeight = CGFloat(visibleRows) * TrayTabView.slotHeight
+                let gridHeight = CGFloat(visibleRows) * TrayTabView.slotHeight
                     + CGFloat(visibleRows - 1) * TrayTabView.verticalSpacing
                     + 10
+                bodyHeight = topZoneHeight + hintHeight + gridHeight
             }
         case .shelf:
             if shelfItems.isEmpty {
@@ -121,12 +147,13 @@ final class NotchIslandController {
         return topClearance + headerHeight + bodyHeight + 12
     }
 
-    private func estimatedUnifiedTrayRows() -> Int {
+    private func estimatedUnifiedTrayRows(for entries: [StatusEntry]) -> Int {
+        guard !entries.isEmpty else { return 1 }
         let maxRowWidth = preferredDrawerWidth - 40
         let spacing = TrayTabView.horizontalSpacing
         var cursorX: CGFloat = 0
         var rows = 1
-        for entry in visibleEntries {
+        for entry in entries {
             let itemWidth: CGFloat = if let badgeText = entry.badgeText, !badgeText.isEmpty {
                 TrayTabView.slotHeight + CGFloat(badgeText.count) * 9 + 14
             } else {
@@ -165,11 +192,13 @@ final class NotchIslandController {
     @ObservationIgnored private var permissionPollTask: Task<Void, Never>?
     @ObservationIgnored private var entryActionTask: Task<Void, Never>?
     @ObservationIgnored private var temporarySeparatorRestoreTask: Task<Void, Never>?
+    @ObservationIgnored private var relaunchHintDismissTask: Task<Void, Never>?
     @ObservationIgnored private var outsideClickMonitor: Any?
     @ObservationIgnored private var lastTriggeredEntryPID: pid_t?
     @ObservationIgnored private var ignoreOutsideClickUntil: ContinuousClock.Instant?
     @ObservationIgnored private var mirroredMenu: NSMenu?
     @ObservationIgnored private var draggedEntryID: StatusEntryID?
+    @ObservationIgnored private var draggedFromRightBar = false
     @ObservationIgnored private var needsReorderSave = false
     @ObservationIgnored private var isShelfDragOutActive = false
     @ObservationIgnored private var isTerminating = false
@@ -272,6 +301,7 @@ final class NotchIslandController {
         hudDismissTask?.cancel()
         fullscreenPeekTask?.cancel()
         temporarySeparatorRestoreTask?.cancel()
+        relaunchHintDismissTask?.cancel()
         discoveryTask?.cancel()
         badgeMonitorTask?.cancel()
         badgeRefreshTask?.cancel()
@@ -289,6 +319,11 @@ final class NotchIslandController {
         temporarySeparatorRestoreTask?.cancel()
         temporarySeparatorRestoreTask = nil
         isArrangeMode.toggle()
+        if isArrangeMode {
+            // Collapse the expanded drawer immediately so the entire right bar (848..1512)
+            // and the native `>` divider handle are 100% unobstructed for manual ⌘+Drag.
+            collapseNow()
+        }
         separatorService.setHidingLeftItems(!isArrangeMode)
         Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(220))
@@ -301,39 +336,116 @@ final class NotchIslandController {
             return false
         }
         if let sepFrame = separatorService.currentSeparatorFrame() {
-            return entry.frame.x >= Double(sepFrame.maxX) - 6
+            return entry.frame.x >= Double(sepFrame.maxX) - 10 && entry.frame.x >= activeDisplay.notchMaxX - 4
         }
         return entry.frame.x >= activeDisplay.notchMaxX
     }
 
-    /// Moves a Status Entry across our native Menu Bar Separator using Accessibility Cmd+Drag
-    /// so users can promote any icon/Live Strip onto the visible right bar or tuck it into the island.
+    /// Teleports a Status Entry across our native Menu Bar Separator using ControlCenter-targeted
+    /// events (zero separator flicker, works even for icons squeezed behind the hardware notch).
     func moveEntryAcrossSeparator(_ entry: StatusEntry, toVisibleRightBar: Bool) {
         guard entryActionTask == nil else { return }
-        let wasHiding = !isArrangeMode
-        entryActionTask = Task { [weak self, statusService, separatorService] in
-            defer { self?.entryActionTask = nil }
-            if wasHiding {
-                separatorService.setHidingLeftItems(false)
-                try? await Task.sleep(for: .milliseconds(220))
+        dismissRelaunchHint()
+        isMovingTopBarEntry = true
+        ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(600)
+        let sepFrame = separatorService.currentSeparatorFrame()
+        let rightBarMinX = CGFloat(activeDisplay.notchMaxX)
+        let screenWidth = CGFloat(activeDisplay.screenFrame.width)
+
+        entryActionTask = Task { [weak self, statusService] in
+            self?.islandPanel?.setTemporarilyClickThrough(true)
+            defer {
+                self?.islandPanel?.setTemporarilyClickThrough(false)
+                self?.isMovingTopBarEntry = false
+                self?.entryActionTask = nil
+                self?.ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(250)
             }
-            guard !Task.isCancelled, let self, let sepFrame = separatorService.currentSeparatorFrame() else {
-                if wasHiding { separatorService.setHidingLeftItems(true) }
+            let outcome = await statusService.teleportEntryAcrossSeparator(
+                entry,
+                toVisibleRightBar: toVisibleRightBar,
+                separatorFrame: sepFrame,
+                rightBarMinX: rightBarMinX,
+                screenWidth: screenWidth
+            )
+            guard !Task.isCancelled, let self else { return }
+            if outcome == .scheduledPreferredPositionOnRelaunch {
+                self.showRelaunchHint(
+                    for: entry,
+                    message: "「\(entry.appName)」被系统顶栏上限卸载，已设为右栏优先"
+                )
+            }
+            try? await Task.sleep(for: .milliseconds(160))
+            self.refreshEntriesAsync(report: false)
+        }
+    }
+
+    func reorderRightBarEntry(sourceID: StatusEntryID, onto targetID: StatusEntryID) {
+        guard sourceID != targetID, entryActionTask == nil else { return }
+        guard let source = visibleEntries.first(where: { $0.id == sourceID }),
+              let target = visibleEntries.first(where: { $0.id == targetID })
+        else { return }
+        let placeRight = source.frame.x < target.frame.x
+        isMovingTopBarEntry = true
+        ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(600)
+
+        entryActionTask = Task { [weak self, statusService] in
+            self?.islandPanel?.setTemporarilyClickThrough(true)
+            defer {
+                self?.islandPanel?.setTemporarilyClickThrough(false)
+                self?.isMovingTopBarEntry = false
+                self?.entryActionTask = nil
+                self?.ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(250)
+            }
+            _ = await statusService.teleportEntry(source, relativeTo: target, placeRight: placeRight)
+            try? await Task.sleep(for: .milliseconds(160))
+            self?.refreshEntriesAsync(report: false)
+        }
+    }
+
+    func showRelaunchHint(for entry: StatusEntry, message: String) {
+        pendingRelaunchHint = (entry, message)
+        syncWindows()
+        relaunchHintDismissTask?.cancel()
+        relaunchHintDismissTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(7))
+            } catch {
                 return
             }
+            guard !Task.isCancelled, let self else { return }
+            self.pendingRelaunchHint = nil
+            self.syncWindows()
+        }
+    }
 
-            let targetX: CGFloat = toVisibleRightBar
-                ? min(CGFloat(self.activeDisplay.screenFrame.x + self.activeDisplay.screenFrame.width) - 190, sepFrame.maxX + 18)
-                : max(CGFloat(self.activeDisplay.screenFrame.x) + 40, sepFrame.minX - 32)
+    func dismissRelaunchHint() {
+        relaunchHintDismissTask?.cancel()
+        relaunchHintDismissTask = nil
+        if pendingRelaunchHint != nil {
+            pendingRelaunchHint = nil
+            syncWindows()
+        }
+    }
 
-            _ = await statusService.moveEntry(entry, toTopBarX: targetX)
-            try? await Task.sleep(for: .milliseconds(160))
-
-            if wasHiding && !self.isArrangeMode {
-                separatorService.setHidingLeftItems(true)
-            }
-            try? await Task.sleep(for: .milliseconds(180))
-            self.refreshEntriesAsync(report: false)
+    func relaunchAppForPendingHint() {
+        guard let entry = pendingRelaunchHint?.entry else { return }
+        dismissRelaunchHint()
+        let appURL: URL? = if let path = entry.appBundlePath, FileManager.default.fileExists(atPath: path) {
+            URL(fileURLWithPath: path)
+        } else if let bundleID = entry.bundleIdentifier {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+        } else {
+            nil
+        }
+        _ = statusService.quitOwningApp(for: entry)
+        guard let appURL else { return }
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = false
+            _ = try? await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+            try? await Task.sleep(for: .milliseconds(900))
+            self?.refreshEntriesAsync(report: false)
         }
     }
 
@@ -568,11 +680,13 @@ final class NotchIslandController {
     }
 
     private func handleGlobalMouseDown(at appKitPoint: NSPoint) {
+        if isGridDragging {
+            finishGridDrag()
+        }
         guard islandState.isExpanded,
               !state.isDrawerPinned,
               mirroredMenu == nil,
               entryActionTask == nil,
-              !isGridDragging,
               !isShelfDragOutActive
         else { return }
         if let until = ignoreOutsideClickUntil, ContinuousClock.now < until { return }
@@ -744,6 +858,8 @@ final class NotchIslandController {
                 return await self.triggerSeparatorHiddenPopover(for: entry)
             }
             if entry.isOccludedByNotch {
+                self.islandPanel?.setTemporarilyClickThrough(true)
+                defer { self.islandPanel?.setTemporarilyClickThrough(false) }
                 return await self.statusService.triggerOccludedPopoverWithTempReveal(for: entry)
             }
             return await self.statusService.triggerPrimaryAction(for: entry)
@@ -758,7 +874,9 @@ final class NotchIslandController {
             if !isArrangeMode { separatorService.setHidingLeftItems(true) }
             return .entryNotFound
         }
+        islandPanel?.setTemporarilyClickThrough(true)
         let outcome = await statusService.triggerOccludedPopoverWithTempReveal(for: entry)
+        islandPanel?.setTemporarilyClickThrough(false)
         scheduleTemporarySeparatorRestore(forPID: entry.pid)
         return outcome
     }
@@ -830,19 +948,53 @@ final class NotchIslandController {
         _ = statusService.quitOwningApp(for: entry)
     }
 
-    func beginGridDrag(_ id: StatusEntryID) {
+    func beginGridDrag(_ id: StatusEntryID, fromRightBar: Bool = false) {
         draggedEntryID = id
+        draggedFromRightBar = fromRightBar
         needsReorderSave = false
     }
 
     func moveGridDrag(to destinationID: StatusEntryID) {
-        guard let sourceID = draggedEntryID, sourceID != destinationID else { return }
+        guard !draggedFromRightBar, let sourceID = draggedEntryID, sourceID != destinationID else { return }
         var next = state
         next.moveEntry(fromID: sourceID, toID: destinationID)
         guard next.orderedIDs != state.orderedIDs else { return }
         state = next
         visibleEntries = state.reconcile(discovered: discoveredEntries)
         needsReorderSave = true
+    }
+
+    func performDropOntoRightBar(onto targetID: StatusEntryID? = nil) -> Bool {
+        guard let sourceID = draggedEntryID,
+              let sourceEntry = visibleEntries.first(where: { $0.id == sourceID })
+        else {
+            finishGridDrag()
+            return false
+        }
+        let wasRightBar = draggedFromRightBar
+        finishGridDrag()
+        if wasRightBar {
+            if let targetID, targetID != sourceID {
+                reorderRightBarEntry(sourceID: sourceID, onto: targetID)
+            }
+        } else {
+            moveEntryAcrossSeparator(sourceEntry, toVisibleRightBar: true)
+        }
+        return true
+    }
+
+    func performDropOntoIslandZone() -> Bool {
+        guard let sourceID = draggedEntryID else {
+            finishGridDrag()
+            return false
+        }
+        let wasRightBar = draggedFromRightBar
+        let sourceEntry = visibleEntries.first(where: { $0.id == sourceID })
+        finishGridDrag()
+        if wasRightBar, let sourceEntry {
+            moveEntryAcrossSeparator(sourceEntry, toVisibleRightBar: false)
+        }
+        return true
     }
 
     func persistGridDrag() {
@@ -854,6 +1006,7 @@ final class NotchIslandController {
     func finishGridDrag() {
         persistGridDrag()
         draggedEntryID = nil
+        draggedFromRightBar = false
     }
 
     private func reconcile(_ mutate: ((inout NotchIslandState) -> Void)? = nil) {

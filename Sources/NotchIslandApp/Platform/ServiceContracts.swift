@@ -1,8 +1,17 @@
 import AppKit
 import NotchIslandDomain
 
+enum MenuBarMoveOutcome: Equatable, Sendable {
+    /// Teleported cleanly across the separator or reordered live on macOS 26 with zero flicker.
+    case moved
+    /// Hard-unmounted by macOS 26 capacity limit (no layer-25 window); updated preferred right-bar position for next relaunch.
+    case scheduledPreferredPositionOnRelaunch
+    /// Move could not complete.
+    case failed
+}
+
 /// Platform boundary for asynchronous Accessibility discovery, in-place menu mirroring,
-/// hidden-popover reveal, and moving entries across the native Menu Bar Separator.
+/// hidden-popover reveal, and zero-flicker teleporting across the native Menu Bar Separator.
 protocol StatusEntryInteracting {
     func isAccessibilityTrusted(promptIfNeeded: Bool) -> Bool
     func discoverEntries() async -> [StatusEntry]
@@ -12,7 +21,14 @@ protocol StatusEntryInteracting {
     func triggerPrimaryAction(for entry: StatusEntry) async -> TriggerOutcome
     func triggerOccludedPopoverWithTempReveal(for entry: StatusEntry) async -> TriggerOutcome
     func triggerRightClickOnVisibleItem(for entry: StatusEntry) async -> TriggerOutcome
-    func moveEntry(_ entry: StatusEntry, toTopBarX targetX: CGFloat) async -> Bool
+    func teleportEntryAcrossSeparator(
+        _ entry: StatusEntry,
+        toVisibleRightBar: Bool,
+        separatorFrame: CGRect?,
+        rightBarMinX: CGFloat,
+        screenWidth: CGFloat
+    ) async -> MenuBarMoveOutcome
+    func teleportEntry(_ source: StatusEntry, relativeTo target: StatusEntry, placeRight: Bool) async -> Bool
     func restoreTemporaryReveal()
     func waitForTemporaryRevealRestoration() async
     func quitOwningApp(for entry: StatusEntry) -> Bool

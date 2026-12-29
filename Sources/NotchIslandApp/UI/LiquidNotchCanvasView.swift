@@ -7,7 +7,8 @@ import UniformTypeIdentifiers
 /// High-refresh (120Hz ProMotion `CADisplayLink`) GPU-backed renderer for the obsidian Notch Island:
 /// - Jelly hover feedback with cursor-coupled magnetic micro-squish (no auto-expand)
 /// - Click-to-unfurl top-to-bottom spring animation with subtle peak elastic overshoot & settle
-/// - Right-side budding liquid bubbles (Notification Number Bubble & Status Capsule Bubble) with metaball pinch-off
+/// - Bottom floating liquid bubbles driven by a zero-allocation C² `sminCubic` Signed Distance Field
+///   so merge (expand/dismiss) and spit-out (collapse/appear) are pure mathematical time-reversals
 /// - Zero `NSWindow` frame resizing during transitions so zero frames are ever dropped
 final class LiquidNotchCanvasView: NSView {
     private weak var controller: NotchIslandController?
@@ -17,12 +18,11 @@ final class LiquidNotchCanvasView: NSView {
 
     private let islandLayer = CAShapeLayer()
     private let rimLayer = CAShapeLayer()
-    private let bubbleShadowLayer = CAShapeLayer()
-    private let bubbleNeckLayer = CAShapeLayer()
-    private let bubbleBodyLayer = CAShapeLayer()
-    private let bubbleRimLayer = CAShapeLayer()
+    private let detachedBubbleLayer = CAShapeLayer()
+    private let detachedBubbleRimLayer = CAShapeLayer()
     private let drawerMaskLayer = CAShapeLayer()
     private let externalIndicatorLayer = CALayer()
+    private let liquidSolver = LiquidFieldSolver()
 
     private var displayLink: CADisplayLink?
     private var lastFrameTimestamp: CFTimeInterval = 0
@@ -38,15 +38,10 @@ final class LiquidNotchCanvasView: NSView {
     private var bubbleAppearSpring = Spring1D(value: 0)
     private var bubbleWidthSpring = Spring1D(value: 58)
     private var bubbleHoverSpring = Spring1D(value: 1)
-    private var notchRecoilSpring = Spring1D(value: 0)
     private var dropletSquashSpring = Spring1D(value: 0)
-    private var liveNotchSurfaceTensionTarget: Double = 0
-    private var wasBubbleTethered = false
-    /// When clicking to expand while a floating droplet is detached below the notch,
-    /// briefly let the droplet kiss & coalesce into the swelling notch belly (~75ms, zero frame-0 jump)
-    /// before handing off with continuous downward momentum into the full drawer unfurl.
-    private var isCoalescingBeforeExpand = false
-    private var coalesceElapsed: CFTimeInterval = 0
+    private var wasLiquidConnected = false
+    /// Anchors the merging droplet at the exact notch bottom captured on click so releasing
+    /// jelly hover never teleports the floating droplet upward on frame 0.
     private var coalesceAnchorY: CGFloat = 33
 
     // MARK: - Targets & Interaction State
@@ -129,21 +124,8 @@ final class LiquidNotchCanvasView: NSView {
     }
 
     private func setupLayers() {
-        bubbleShadowLayer.fillColor = NSColor.black.cgColor
-        bubbleShadowLayer.shadowColor = NSColor.black.cgColor
-        bubbleShadowLayer.shadowOpacity = 0.34
-        bubbleShadowLayer.shadowRadius = 7
-        bubbleShadowLayer.shadowOffset = CGSize(width: 0, height: -3)
-        layer?.addSublayer(bubbleShadowLayer)
-
-        // Separate solid-black layers for neck, droplet, and island so overlapping paths
-        // NEVER cancel out under CGPath winding rules at any animation frame.
-        bubbleNeckLayer.fillColor = NSColor.black.cgColor
-        layer?.addSublayer(bubbleNeckLayer)
-
-        bubbleBodyLayer.fillColor = NSColor.black.cgColor
-        layer?.addSublayer(bubbleBodyLayer)
-
+        // Unified obsidian island layer (carries both the notch and the merged liquid droplet
+        // as ONE single CGPath while connected — zero seams, zero internal shadow or rim cuts).
         islandLayer.fillColor = NSColor.black.cgColor
         islandLayer.shadowColor = NSColor.black.cgColor
         islandLayer.shadowOpacity = 0
@@ -151,11 +133,19 @@ final class LiquidNotchCanvasView: NSView {
         islandLayer.shadowOffset = CGSize(width: 0, height: -6)
         layer?.addSublayer(islandLayer)
 
-        bubbleRimLayer.fillColor = NSColor.clear.cgColor
-        bubbleRimLayer.strokeColor = NSColor.white.withAlphaComponent(0.13).cgColor
-        bubbleRimLayer.lineWidth = 0.75
-        bubbleRimLayer.opacity = 0
-        layer?.addSublayer(bubbleRimLayer)
+        // Populated ONLY once the C² SDF saddle physically splits the droplet into a separate loop.
+        detachedBubbleLayer.fillColor = NSColor.black.cgColor
+        detachedBubbleLayer.shadowColor = NSColor.black.cgColor
+        detachedBubbleLayer.shadowOpacity = 0
+        detachedBubbleLayer.shadowRadius = 7
+        detachedBubbleLayer.shadowOffset = CGSize(width: 0, height: -3)
+        layer?.addSublayer(detachedBubbleLayer)
+
+        detachedBubbleRimLayer.fillColor = NSColor.clear.cgColor
+        detachedBubbleRimLayer.strokeColor = NSColor.white.withAlphaComponent(0.13).cgColor
+        detachedBubbleRimLayer.lineWidth = 0.75
+        detachedBubbleRimLayer.opacity = 0
+        layer?.addSublayer(detachedBubbleRimLayer)
 
         rimLayer.fillColor = NSColor.clear.cgColor
         rimLayer.strokeColor = NSColor.white.withAlphaComponent(0.11).cgColor
@@ -249,21 +239,15 @@ final class LiquidNotchCanvasView: NSView {
             isPressingNotch = false
             pointerOffsetNormalizedX = 0
             pointerDepthNormalizedY = 0
-            if bubbleAppearSpring.value > 0.25 {
+            if bubbleAppearSpring.value > 0.20 {
                 // Capture the exact current notch bottom baseline so the floating droplet
                 // never teleports upward on frame 0 when jelly hover releases.
-                let liveBottom = max(baseBarHeight, CGFloat(heightSpring.value + jellyDepthSpring.value + notchRecoilSpring.value))
+                let liveBottom = max(baseBarHeight, CGFloat(heightSpring.value + jellyDepthSpring.value))
                 coalesceAnchorY = min(liveBottom, baseBarHeight + 10.0)
-                isCoalescingBeforeExpand = true
-                coalesceElapsed = 0
-                bubbleAppearSpring.velocity = min(bubbleAppearSpring.velocity, -2.2)
+                bubbleAppearSpring.velocity = min(bubbleAppearSpring.velocity, -2.5)
             } else {
-                isCoalescingBeforeExpand = false
                 coalesceAnchorY = baseBarHeight
             }
-        } else if !expanded {
-            isCoalescingBeforeExpand = false
-            coalesceElapsed = 0
         }
 
         if let bubble, !expanded {
@@ -316,24 +300,14 @@ final class LiquidNotchCanvasView: NSView {
 
     private func updateSpringTargets() {
         if isExpanded {
-            if isCoalescingBeforeExpand {
-                // Phase 1 (0..~80ms): Notch swells gently down & wide to kiss the rising droplet
-                // so the two black liquid bodies visibly bridge and weld before pouring downward.
-                widthSpring.target = Double(collapsedBaseWidth) + 34.0
-                heightSpring.target = Double(coalesceAnchorY) + 12.0
-                topRadiusSpring.target = 11.5
-                bottomRadiusSpring.target = 15.5
-            } else {
-                widthSpring.target = Double(expandedWidth)
-                heightSpring.target = Double(expandedHeight)
-                topRadiusSpring.target = 16
-                bottomRadiusSpring.target = 25
-            }
+            widthSpring.target = Double(expandedWidth)
+            heightSpring.target = Double(expandedHeight)
+            topRadiusSpring.target = 16
+            bottomRadiusSpring.target = 25
             jellyOffsetXSpring.target = 0
             jellyDepthSpring.target = 0
             bubbleAppearSpring.target = 0
             bubbleHoverSpring.target = 1
-            notchRecoilSpring.target = 0
             dropletSquashSpring.target = 0
         } else {
             let pressWidthDelta: Double = isPressingNotch ? -5.0 : 0.0
@@ -353,17 +327,15 @@ final class LiquidNotchCanvasView: NSView {
                 : 0
 
             // Wait until the collapsing drawer finishes tucking cleanly back into the physical notch
-            // so the user witnesses the complete time-reversed coalescence: dome bulge -> wet fillet
-            // -> hourglass capillary neck -> clean snap-off -> soft liquid wobble!
-            let drawerBackInNotch = heightSpring.value <= Double(baseBarHeight) + 3.5
-                && widthSpring.value <= Double(collapsedBaseWidth) + 26.0
+            // so the user witnesses the complete time-reversed spit-out from a pure obsidian notch.
+            let drawerBackInNotch = heightSpring.value <= Double(baseBarHeight) + 3.0
+                && widthSpring.value <= Double(collapsedBaseWidth) + 20.0
             let shouldShowBubbleNow = hasActiveBubble && drawerBackInNotch
             bubbleAppearSpring.target = shouldShowBubbleNow ? 1.0 : 0.0
             let hoverCloseExtra: Double = (activeBubbleIsTask && isHoveringBubble) ? 22.0 : 0.0
             bubbleWidthSpring.target = Double(targetBubbleWidth) + hoverCloseExtra
             let bubbleScale: Double = isPressingBubble ? 0.94 : (isHoveringBubble ? 1.04 : 1.0)
             bubbleHoverSpring.target = shouldShowBubbleNow ? bubbleScale : 1.0
-            notchRecoilSpring.target = liveNotchSurfaceTensionTarget
             dropletSquashSpring.target = 0
         }
     }
@@ -395,8 +367,6 @@ final class LiquidNotchCanvasView: NSView {
     }
 
     private func snapAllSprings() {
-        isCoalescingBeforeExpand = false
-        coalesceElapsed = 0
         widthSpring.snap(to: widthSpring.target)
         heightSpring.snap(to: heightSpring.target)
         topRadiusSpring.snap(to: topRadiusSpring.target)
@@ -406,10 +376,8 @@ final class LiquidNotchCanvasView: NSView {
         bubbleAppearSpring.snap(to: bubbleAppearSpring.target)
         bubbleWidthSpring.snap(to: bubbleWidthSpring.target)
         bubbleHoverSpring.snap(to: bubbleHoverSpring.target)
-        notchRecoilSpring.snap(to: 0)
         dropletSquashSpring.snap(to: 0)
-        liveNotchSurfaceTensionTarget = 0
-        wasBubbleTethered = false
+        wasLiquidConnected = false
     }
 
     @objc private func handleDisplayLink(_ link: CADisplayLink) {
@@ -418,33 +386,20 @@ final class LiquidNotchCanvasView: NSView {
         lastFrameTimestamp = now
         let dt = rawDt > 0 ? rawDt : (1.0 / 120.0)
 
-        if isCoalescingBeforeExpand {
-            coalesceElapsed += dt
-            // Hand off seamlessly into the full drawer unfurl as soon as the droplet has welded
-            // into the swelling notch belly (~75–90ms), preserving full downward momentum.
-            if !isExpanded || bubbleAppearSpring.value <= 0.42 || coalesceElapsed >= 0.095 {
-                isCoalescingBeforeExpand = false
-            }
-        }
-
         updateSpringTargets()
 
-        // Asymmetric physics profiles tuned for tactile jelly hover, liquid coalescence, & elastic unfurl:
+        // Asymmetric physics profiles tuned for tactile jelly hover & continuous top-to-bottom elastic unfurl
+        // (zero two-stage target hitch — the C² SDF seamlessly swallows a merging droplet in one fluid motion):
         let widthResponse: Double
         let widthDamping: Double
         let heightResponse: Double
         let heightDamping: Double
 
-        if isCoalescingBeforeExpand {
-            // Soft liquid swell reaching down to meet the rising droplet on frame 1.
-            heightResponse = 0.28
-            heightDamping = 0.78
-            widthResponse = 0.32
-            widthDamping = 0.80
-        } else if isExpanded {
-            // Unfurl: height leads slightly ahead of width so black obsidian pours DOWN out of the notch,
-            // with ~4.5% subtle elastic peak overshoot before settling smoothly back.
-            heightResponse = 0.37
+        if isExpanded {
+            // While an active droplet is still fusing into the descending wave, soften height response
+            // slightly (0.41 -> 0.37) so the C² liquid bridge visibly forms & melts with zero pause.
+            let mergingBubble = bubbleAppearSpring.value > 0.25 && heightSpring.value < Double(coalesceAnchorY) + 34.0
+            heightResponse = mergingBubble ? 0.41 : 0.37
             heightDamping = 0.70
             widthResponse = 0.43
             widthDamping = 0.72
@@ -471,11 +426,11 @@ final class LiquidNotchCanvasView: NSView {
         active = jellyDepthSpring.step(dt: dt, response: 0.28, dampingRatio: 0.60) || active
 
         let isBubblingOut = bubbleAppearSpring.target > 0.5
-        // Spit-out (0.45 / 0.64) gives a lush organic emergence + necking + soft post-snap settle;
-        // Expand merge (0.29 / 0.90) pulls the droplet briskly across the capillary bridge into the belly;
-        // Collapsed dismiss (0.37 / 0.86) plays as the exact time-reverse of spit-out.
-        let bubbleResponse = isBubblingOut ? 0.45 : (isExpanded ? 0.29 : 0.37)
-        let bubbleDamping = isBubblingOut ? 0.64 : (isExpanded ? 0.90 : 0.86)
+        // Spit-out (0.48 / 0.68): organic central bead emergence -> C² necking -> soft settle;
+        // Expand merge (0.30 / 0.90): brisk magnetic pull into the descending obsidian wave;
+        // Collapsed dismiss (0.42 / 0.86): exact time-reversed merge back into the flat notch.
+        let bubbleResponse = isBubblingOut ? 0.48 : (isExpanded ? 0.30 : 0.42)
+        let bubbleDamping = isBubblingOut ? 0.68 : (isExpanded ? 0.90 : 0.86)
         active = bubbleAppearSpring.step(
             dt: dt, response: bubbleResponse, dampingRatio: bubbleDamping,
             positionEpsilon: 0.002, velocityEpsilon: 0.01
@@ -485,17 +440,10 @@ final class LiquidNotchCanvasView: NSView {
             dt: dt, response: 0.24, dampingRatio: 0.58,
             positionEpsilon: 0.002, velocityEpsilon: 0.01
         ) || active
-        active = notchRecoilSpring.step(
-            dt: dt, response: 0.25, dampingRatio: 0.48,
-            positionEpsilon: 0.02, velocityEpsilon: 0.1
-        ) || active
         active = dropletSquashSpring.step(
-            dt: dt, response: 0.28, dampingRatio: 0.46,
+            dt: dt, response: 0.26, dampingRatio: 0.48,
             positionEpsilon: 0.002, velocityEpsilon: 0.01
         ) || active
-        if isCoalescingBeforeExpand {
-            active = true
-        }
 
         renderFrame()
 
@@ -517,160 +465,180 @@ final class LiquidNotchCanvasView: NSView {
         let anchorCenterX = notchCenterInCanvasX > 0 ? notchCenterInCanvasX : bounds.midX
         let centerX = anchorCenterX + CGFloat(jellyOffsetXSpring.value)
         let bodyW = max(baseNotchWidth, CGFloat(widthSpring.value))
-        let recoilDelta = isExpanded ? 0.0 : max(-2.2, min(2.8, notchRecoilSpring.value))
-        let bodyH = max(baseBarHeight, CGFloat(heightSpring.value + jellyDepthSpring.value + recoilDelta))
+        let bodyH = max(baseBarHeight, CGFloat(heightSpring.value + jellyDepthSpring.value))
         let topR = CGFloat(max(4, topRadiusSpring.value))
         let botR = CGFloat(max(6, bottomRadiusSpring.value))
 
         let bodyRect = CGRect(x: centerX - bodyW / 2, y: 0, width: bodyW, height: bodyH)
-        let notchPath = Self.makeNotchPath(in: bodyRect, topRadius: topR, bottomRadius: botR)
-        let notchFlatHalf = max(24.0, Double(bodyW * 0.5 - topR - botR))
+        let pureNotchPath = Self.makeNotchPath(in: bodyRect, topRadius: topR, bottomRadius: botR)
 
-        // Expand progress 0...1 drives content fade, shadow, and hairline rim smoothly at 120Hz.
+        // Expand progress 0...1 drives drawer content fade, shadow, and hairline rim smoothly at 120Hz.
         let maxDeltaH = max(1, expandedHeight - baseBarHeight)
         let expandProgress = min(max(Double(bodyH - baseBarHeight) / Double(maxDeltaH), 0), 1)
 
-        // Bottom-centered liquid droplet physics:
-        // - Starts fully hidden inside the notch (`startTopY = anchor - rawBubbleH`) so protrusion grows
-        //   smoothly from 0pt with zero pop.
-        // - During coalescence before expand, anchors at `coalesceAnchorY` so releasing jelly hover
-        //   never teleports the droplet upward on frame 0.
-        // - While tethered by the capillary bridge, surface tension pulls the droplet slightly taller
-        //   (prolate) and bows the notch gently downward; on pinch-off snap, both recoil elastically!
+        // Bottom-centered C² liquid droplet state:
+        // - Emerges as a genuine rounded black liquid bead (`bW == bH`) while swelling out of the notch
+        //   and stretching through the capillary neck, then blooms smoothly outward into the full pill
+        //   width once detached. Merge plays the exact mathematical time-reversal!
         let bubbleAppear = CGFloat(max(0, bubbleAppearSpring.value))
         let clampedAppear = Double(min(max(bubbleAppear, 0), 1))
-        let rawBubbleH: CGFloat = 26
-        let rawBubbleW = CGFloat(max(Double(rawBubbleH), bubbleWidthSpring.value))
+        let targetFullH: CGFloat = 26
+        let targetFullW = CGFloat(max(Double(targetFullH), bubbleWidthSpring.value))
         let hoverScale = CGFloat(bubbleHoverSpring.value)
 
-        // Emerging bud starts as a compact organic liquid bead (`0.56x` width, `0.84x` height)
-        // and expands gracefully into the full capsule as it pulls down — and draws inward on merge.
-        let emergeEase = MotionCurves.smoothstep(edge0: 0.0, edge1: 0.82, x: clampedAppear)
-        let baseH = rawBubbleH * CGFloat(0.84 + 0.16 * emergeEase) * hoverScale
-        let baseW = max(baseH, rawBubbleW * CGFloat(0.56 + 0.44 * emergeEase) * hoverScale)
+        let baseH = CGFloat(22.0 + 4.0 * MotionCurves.smoothstep(edge0: 0.10, edge1: 0.82, x: clampedAppear)) * hoverScale
+        let widthBloom = MotionCurves.smoothstep(edge0: 0.58, edge1: 0.98, x: clampedAppear)
+        let baseW = (baseH + (targetFullW * hoverScale - baseH) * CGFloat(widthBloom))
+
+        // Subtle volume-conserving liquid recoil wobble immediately after capillary pinch-off.
+        let squash = max(-0.08, min(0.08, dropletSquashSpring.value))
+        let bH = baseH * CGFloat(1.0 + squash)
+        let bW = max(bH, baseW * CGFloat(1.0 / sqrt(max(0.85, 1.0 + squash))))
 
         let anchorNotchBottomY: CGFloat = isExpanded
             ? coalesceAnchorY
             : min(bodyRect.maxY, baseBarHeight + 10.0)
-        let startTopY = anchorNotchBottomY - baseH
+        let startTopY = anchorNotchBottomY - bH * 0.92
         let endTopY = anchorNotchBottomY + 8.5
-        let rawTopY = startTopY + (endTopY - startTopY) * bubbleAppear
-        let rawGap = Double(rawTopY - bodyRect.maxY)
-        let detachGap = 8.0
-
-        // Evaluate capillary bridge first so its surface tension drives real-time liquid squash & stretch.
-        let preBridge = LiquidBridgeProfile.compute(
-            gap: rawGap,
-            bubbleWidth: Double(baseW),
-            bubbleHeight: Double(baseH),
-            notchFlatHalf: notchFlatHalf,
-            detachGap: detachGap
-        )
-        let tension = preBridge?.tension ?? 0.0
-
-        // Volume-conserving liquid deformation:
-        // - Positive `stretch` = prolate (taller, narrower) while stretched by capillary tether
-        // - Negative `stretch` = oblate (wider, flatter) during elastic post-snap wobble
-        let velocityStretch = max(-0.04, min(0.04, bubbleAppearSpring.velocity * 0.012))
-        let prolateBias = (preBridge != nil && !preBridge!.isSubmerged) ? (0.075 * tension) : (0.03 * tension)
-        let squash = max(-0.10, min(0.12, prolateBias + dropletSquashSpring.value + velocityStretch))
-        let stretchY = CGFloat(1.0 + squash)
-        let stretchX = CGFloat(1.0 / sqrt(max(0.82, 1.0 + squash)))
-
-        let bH = baseH * stretchY
-        let bW = max(bH, baseW * stretchX)
-        // Keep the top contact surface aligned with `rawTopY` when prolate so neck gap stays smooth.
-        let bTopY = rawTopY - (bH - baseH) * (preBridge != nil ? 0.25 : 0.5)
+        let bTopY = startTopY + (endTopY - startTopY) * bubbleAppear
         let bubbleRect = CGRect(x: centerX - bW * 0.5, y: bTopY, width: bW, height: bH)
 
-        // How far the droplet still protrudes below the live island body (0 once engulfed on expand).
         let protrudingBelowIsland = Double(bubbleRect.maxY - bodyRect.maxY)
-        let exposedFactor = MotionCurves.smoothstep(edge0: 0.0, edge1: 6.0, x: protrudingBelowIsland)
+        let exposedFactor = MotionCurves.smoothstep(edge0: 0.0, edge1: 5.0, x: protrudingBelowIsland)
         let liveGap = Double(bubbleRect.minY - bodyRect.maxY)
+        let bubbleVisible = bubbleAppear > 0.015 && protrudingBelowIsland > 0.35
 
-        if bubbleAppear > 0.012 && protrudingBelowIsland > 0.35 {
-            let bridge = LiquidBridgeProfile.compute(
-                gap: liveGap,
-                bubbleWidth: Double(bW),
-                bubbleHeight: Double(bH),
-                notchFlatHalf: notchFlatHalf,
-                detachGap: detachGap
-            )
+        // C² smooth-minimum radius `k`:
+        // - Constant (~18pt collapsed, ~20pt expanding) while merging/necking -> exact saddle split at gap ≈ 6.0pt
+        // - Relaxes smoothly to 0 across `gap = 6.1..8.2pt` so both rebounding surfaces flatten into crisp
+        //   resting geometry at `8.5pt` (and the fast analytical path takes over at 0% CPU!).
+        let maxK = isExpanded ? 20.0 : 17.8
+        let smoothK = bubbleVisible ? maxK * (1.0 - MotionCurves.smoothstep(edge0: 6.0, edge1: 8.2, x: liveGap)) : 0.0
 
-            // Detect exact capillary pinch-off (spit-out snap) & kiss (merge contact) transitions
-            // to inject subtle, physical surface-tension recoil impulses into both liquid bodies.
-            let isTetheredNow = bridge != nil && liveGap > -10.0
-            if wasBubbleTethered && !isTetheredNow && liveGap >= detachGap && bubbleAppearSpring.velocity > 0.05 {
-                // Capillary thread just snapped! Notch bottom snaps flat upward; freed droplet recoils oblate.
-                notchRecoilSpring.velocity -= 26.0
-                dropletSquashSpring.velocity -= 1.35
-            } else if !wasBubbleTethered && isTetheredNow && liveGap > 0 && bubbleAppearSpring.velocity < -0.05 {
-                // Approaching droplet just kissed the notch! Notch tugs gently downward; droplet reaches up.
-                notchRecoilSpring.velocity += 18.0
-                dropletSquashSpring.velocity += 0.95
-            }
-            wasBubbleTethered = isTetheredNow
+        var finalIslandPath = pureNotchPath
+        var finalDetachedPath: CGPath?
+        var isLiquidConnected = false
 
-            let bubblePath = CGPath(
-                roundedRect: bubbleRect,
-                cornerWidth: bH * 0.5,
-                cornerHeight: bH * 0.5,
-                transform: nil
-            )
-
-            if let bridge {
-                // While tethered, surface tension gently pulls the collapsed notch bottom downward (~1.5pt).
-                liveNotchSurfaceTensionTarget = (!isExpanded && !bridge.isSubmerged) ? (1.5 * bridge.tension) : 0
-                bubbleNeckLayer.path = Self.makeLiquidBridgePath(
-                    centerX: centerX,
-                    notchBottomY: bodyRect.maxY,
-                    bubbleRect: bubbleRect,
-                    profile: bridge
+        if bubbleVisible {
+            if smoothK > 0.06 {
+                let hwN = max(Double(botR + 2), Double(bodyW * 0.5 - topR))
+                let rB = Double(bH * 0.5)
+                let field = LiquidFieldParams(
+                    notchHalfWidth: hwN,
+                    notchHeight: Double(bodyH),
+                    notchTopRadius: Double(topR),
+                    notchBottomRadius: Double(botR),
+                    bubbleFlatHalf: max(0.0, Double(bW * 0.5) - rB),
+                    bubbleCenterY: Double(bubbleRect.midY),
+                    bubbleRadius: rB,
+                    hasBubble: true,
+                    smoothRadius: smoothK,
+                    neckFocus: max(14.0, Double(bW) * 0.34)
                 )
-                bubbleNeckLayer.opacity = Float(bridge.opacity)
+                let solution = liquidSolver.solve(field, cellSize: 1.9)
+                if solution.notchChain.count >= 2 {
+                    finalIslandPath = Self.makeUnifiedNotchPath(
+                        centerX: centerX,
+                        notchHalfWidth: CGFloat(hwN),
+                        topRadius: topR,
+                        chain: solution.notchChain
+                    )
+                }
+                if let detachedLoop = solution.detachedLoop, detachedLoop.count >= 4 {
+                    finalDetachedPath = Self.makeClosedContourPath(centerX: centerX, loop: detachedLoop)
+                }
+                isLiquidConnected = solution.isConnected
             } else {
-                liveNotchSurfaceTensionTarget = 0
-                bubbleNeckLayer.path = nil
-                bubbleNeckLayer.opacity = 0
+                // Fully detached & calm: skip SDF grid completely (0.00ms) and render exact crisp capsule.
+                finalDetachedPath = CGPath(
+                    roundedRect: bubbleRect,
+                    cornerWidth: bH * 0.5,
+                    cornerHeight: bH * 0.5,
+                    transform: nil
+                )
+                isLiquidConnected = false
             }
 
-            bubbleBodyLayer.path = bubblePath
-            bubbleBodyLayer.opacity = 1
-            bubbleShadowLayer.path = bubblePath
-            bubbleShadowLayer.opacity = Float(min(1, Double(bubbleAppear) * 1.1) * exposedFactor)
+            // Inject a gentle oblate liquid recoil the exact frame the SDF saddle splits on spit-out.
+            if wasLiquidConnected && !isLiquidConnected && bubbleAppearSpring.velocity > 0.05 {
+                dropletSquashSpring.velocity -= 0.95
+            }
+            wasLiquidConnected = isLiquidConnected
 
-            // Only reveal the hairline glass rim AFTER the capillary neck breaks so no stroke
-            // ever cuts visibly across the black liquid bridge while the two droplets are joined.
-            let detachedRimFactor = MotionCurves.smoothstep(edge0: detachGap - 1.2, edge1: detachGap + 0.6, x: liveGap)
-            bubbleRimLayer.path = bubblePath
-            bubbleRimLayer.opacity = Float(MotionCurves.smoothstep(edge0: 0.55, edge1: 0.98, x: clampedAppear) * detachedRimFactor * exposedFactor)
+            if let detachedPath = finalDetachedPath {
+                detachedBubbleLayer.path = detachedPath
+                detachedBubbleLayer.opacity = 1
+                // Fade drop shadow and hairline glass rim in smoothly ONLY AFTER saddle detachment
+                // so zero grey shadow fog or white stroke ever muddies the pure black liquid neck!
+                let detachReveal = MotionCurves.smoothstep(edge0: 5.9, edge1: 8.3, x: liveGap) * exposedFactor
+                detachedBubbleLayer.shadowOpacity = Float(0.28 * detachReveal)
+                detachedBubbleLayer.shadowPath = detachReveal > 0.005 ? detachedPath : nil
+                detachedBubbleRimLayer.path = detachedPath
+                detachedBubbleRimLayer.opacity = Float(MotionCurves.smoothstep(edge0: 6.4, edge1: 8.4, x: liveGap) * exposedFactor)
+            } else {
+                detachedBubbleLayer.path = nil
+                detachedBubbleLayer.opacity = 0
+                detachedBubbleLayer.shadowOpacity = 0
+                detachedBubbleLayer.shadowPath = nil
+                detachedBubbleRimLayer.path = nil
+                detachedBubbleRimLayer.opacity = 0
+            }
 
-            liveBubbleHitRect = (!isExpanded && liveGap > 0) ? bubbleRect.insetBy(dx: -4, dy: -3) : .zero
+            liveBubbleHitRect = (!isExpanded && !isLiquidConnected && liveGap > 0)
+                ? bubbleRect.insetBy(dx: -4, dy: -3)
+                : .zero
 
-            // Keep pure black obsidian ink during liquid dome/neck morphing; bloom content cleanly once detached.
-            let contentAlpha = MotionCurves.smoothstep(edge0: 0.52, edge1: 0.95, x: clampedAppear) * exposedFactor
-            bubbleHost.isHidden = contentAlpha <= 0.01
-            bubbleHost.frame = bubbleRect
-            bubbleHost.alphaValue = CGFloat(contentAlpha)
+            // Keep bubbleHost at its stable resting width (never shrinking SwiftUI layout to 30pt and
+            // truncating text!) and bloom content smoothly only once detached and near full width.
+            let contentAlpha = (!isLiquidConnected)
+                ? MotionCurves.smoothstep(edge0: 0.80, edge1: 0.98, x: clampedAppear) * exposedFactor
+                : 0.0
+            if contentAlpha > 0.01 {
+                bubbleHost.isHidden = false
+                let stableFrame = CGRect(
+                    x: bubbleRect.midX - targetFullW * 0.5,
+                    y: bubbleRect.midY - targetFullH * 0.5,
+                    width: targetFullW,
+                    height: targetFullH
+                )
+                if bubbleHost.frame != stableFrame {
+                    bubbleHost.frame = stableFrame
+                }
+                bubbleHost.alphaValue = CGFloat(contentAlpha)
+                let contentScale = CGFloat(0.86 + 0.14 * contentAlpha) * hoverScale
+                if abs(contentScale - 1.0) < 0.002 {
+                    bubbleHost.layer?.transform = CATransform3DIdentity
+                } else {
+                    var t = CATransform3DIdentity
+                    t = CATransform3DTranslate(t, targetFullW * 0.5, targetFullH * 0.5, 0)
+                    t = CATransform3DScale(t, contentScale, contentScale, 1)
+                    t = CATransform3DTranslate(t, -targetFullW * 0.5, -targetFullH * 0.5, 0)
+                    bubbleHost.layer?.transform = t
+                }
+            } else {
+                bubbleHost.isHidden = true
+            }
         } else {
-            wasBubbleTethered = false
-            liveNotchSurfaceTensionTarget = 0
-            bubbleNeckLayer.path = nil
-            bubbleNeckLayer.opacity = 0
-            bubbleBodyLayer.path = nil
-            bubbleBodyLayer.opacity = 0
-            bubbleShadowLayer.path = nil
-            bubbleShadowLayer.opacity = 0
-            bubbleRimLayer.path = nil
-            bubbleRimLayer.opacity = 0
+            wasLiquidConnected = false
+            detachedBubbleLayer.path = nil
+            detachedBubbleLayer.opacity = 0
+            detachedBubbleLayer.shadowOpacity = 0
+            detachedBubbleLayer.shadowPath = nil
+            detachedBubbleRimLayer.path = nil
+            detachedBubbleRimLayer.opacity = 0
             liveBubbleHitRect = .zero
             bubbleHost.isHidden = true
         }
 
-        islandLayer.path = notchPath
-        islandLayer.shadowOpacity = Float(expandProgress * 0.44)
+        islandLayer.path = finalIslandPath
+        // Delay the large drawer drop shadow slightly past initial merge so it never casts grey haze
+        // around the black liquid neck during coalescence, and pass shadowPath directly to avoid
+        // offscreen CoreAnimation alpha-mask rasterization at 120Hz.
+        let drawerShadowFactor = MotionCurves.smoothstep(edge0: 0.08, edge1: 0.55, x: expandProgress)
+        islandLayer.shadowOpacity = Float(drawerShadowFactor * 0.44)
+        islandLayer.shadowPath = drawerShadowFactor > 0.005 ? finalIslandPath : nil
 
-        rimLayer.path = notchPath
+        rimLayer.path = finalIslandPath
         if isDragHovering {
             rimLayer.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
             rimLayer.lineWidth = 1.5
@@ -679,7 +647,7 @@ final class LiquidNotchCanvasView: NSView {
             rimLayer.strokeColor = NSColor.white.withAlphaComponent(0.11).cgColor
             rimLayer.lineWidth = 0.75
             let externalRim: Float = hasPhysicalNotch ? 0 : 0.55
-            rimLayer.opacity = max(externalRim, Float(expandProgress))
+            rimLayer.opacity = max(externalRim, Float(MotionCurves.smoothstep(edge0: 0.06, edge1: 0.55, x: expandProgress)))
         }
 
         // Subtle grabber bar on external non-notched displays while collapsed.
@@ -779,123 +747,59 @@ final class LiquidNotchCanvasView: NSView {
         return path
     }
 
-    /// Renders an exact G¹/C¹-continuous liquid bridge between the flat notch bottom and the droplet:
-    /// - Submerged (`isSubmerged == true`): silky concave wet fillets sweeping horizontally off the notch
-    ///   bottom and landing strictly tangent onto the droplet's rounded shoulders (zero V-corners).
-    /// - Separating/approaching (`isSubmerged == false`): dual C¹ cubic Bézier capillary hourglass with
-    ///   horizontal tangent at the notch, vertical tangent at the pinch waist, and exact perimeter
-    ///   tangent (flat top OR circular shoulder) at the droplet.
-    private static func makeLiquidBridgePath(
+    /// Stitches the crisp top concave notch ears seamlessly onto the C² SDF bottom chain
+    /// (which already includes the fused droplet whenever connected) as ONE unified CGPath.
+    private static func makeUnifiedNotchPath(
         centerX: CGFloat,
-        notchBottomY: CGFloat,
-        bubbleRect: CGRect,
-        profile: LiquidBridgeProfile
+        notchHalfWidth: CGFloat,
+        topRadius: CGFloat,
+        chain: [LiquidContourVertex]
     ) -> CGPath {
-        let yTop = notchBottomY
-        let xTop = CGFloat(profile.xTop)
-        let xWaist = CGFloat(profile.xWaist)
-        let yWaist = yTop + CGFloat(profile.yWaistOffset)
-        let xAttach = CGFloat(profile.xAttach)
-        let yAttach = yTop + CGFloat(profile.yAttachOffset)
-        let tx = CGFloat(profile.attachTangentX)
-        let ty = CGFloat(profile.attachTangentY)
-
         let path = CGMutablePath()
-        // Tuck 3pt into the notch interior so Retina antialiasing never leaves a subpixel hairline seam.
-        path.move(to: CGPoint(x: centerX - xTop, y: yTop - 3.0))
-        path.addLine(to: CGPoint(x: centerX - xTop, y: yTop))
-
-        if profile.isSubmerged {
-            // Left & right concave wet fillets: P0 -> P2 (symmetric across centerX).
-            // On the right side, clockwise droplet tangent is `(tx, ty)`, so the backward handle
-            // leaving P2 toward P0 goes along `(-tx, -ty)`, giving unsigned radial offset `xAttach - tx * hLen`.
-            let dy = max(0.5, yAttach - yTop)
-            let dx = max(2.0, xTop - xAttach)
-            let c1x = xTop - dx * 0.56
-            let hLen = min(dy / max(0.35, ty) * 0.62, dx * 0.85)
-            let c2x = min(xTop, max(0, xAttach - tx * hLen))
-            let c2y = max(yTop + 0.25, yAttach - ty * hLen)
-
-            path.addCurve(
-                to: CGPoint(x: centerX - xAttach, y: yAttach),
-                control1: CGPoint(x: centerX - c1x, y: yTop),
-                control2: CGPoint(x: centerX - c2x, y: c2y)
-            )
-            // Convex capsule interior chord between P2_L and P2_R
-            path.addLine(to: CGPoint(x: centerX + xAttach, y: yAttach))
-            // Right concave wet fillet: P2_R -> P0_R
-            path.addCurve(
-                to: CGPoint(x: centerX + xTop, y: yTop),
-                control1: CGPoint(x: centerX + c2x, y: c2y),
-                control2: CGPoint(x: centerX + c1x, y: yTop)
-            )
-        } else {
-            // Upper half (notch -> waist): horizontal at yTop, vertical at waist.
-            let topDx = max(1.0, xTop - xWaist)
-            let topDy = max(0.5, yWaist - yTop)
-            let c1aX = xTop - topDx * 0.58
-            let c1bY = yWaist - topDy * 0.52
-
-            // Lower half (waist -> droplet surface): vertical at waist, exact pill tangent at P2.
-            let botDx = max(0.5, xAttach - xWaist)
-            let botDy = max(0.5, yAttach - yWaist)
-            let c2aY = yWaist + botDy * 0.52
-
-            let c2bX: CGFloat
-            let c2bY: CGFloat
-            if ty < 0.01 {
-                // Attached on the pill's horizontal flat top
-                c2bX = xAttach - botDx * 0.58
-                c2bY = yAttach
-            } else {
-                // Attached on the pill's curved circular shoulder: point backward along `-T = (-tx, -ty)`
-                let rawLen = hypot(botDx, botDy) * 0.52
-                let maxByX = botDx / max(0.2, tx) * 0.76
-                let maxByY = botDy / max(0.2, ty) * 0.76
-                let h = min(rawLen, maxByX, maxByY)
-                c2bX = xAttach - tx * h
-                c2bY = yAttach - ty * h
-            }
-
-            // Left side descending: P0_L -> Pm_L -> P2_L
-            path.addCurve(
-                to: CGPoint(x: centerX - xWaist, y: yWaist),
-                control1: CGPoint(x: centerX - c1aX, y: yTop),
-                control2: CGPoint(x: centerX - xWaist, y: c1bY)
-            )
-            path.addCurve(
-                to: CGPoint(x: centerX - xAttach, y: yAttach),
-                control1: CGPoint(x: centerX - xWaist, y: c2aY),
-                control2: CGPoint(x: centerX - c2bX, y: c2bY)
-            )
-
-            // Tuck 2.5pt inside the droplet when attached near its flat top to eliminate any seam.
-            if yAttach < bubbleRect.minY + 2.5 {
-                let innerX = max(0, xAttach - 1.5)
-                let innerY = min(bubbleRect.midY, yAttach + 2.5)
-                path.addLine(to: CGPoint(x: centerX - innerX, y: innerY))
-                path.addLine(to: CGPoint(x: centerX + innerX, y: innerY))
-                path.addLine(to: CGPoint(x: centerX + xAttach, y: yAttach))
-            } else {
-                path.addLine(to: CGPoint(x: centerX + xAttach, y: yAttach))
-            }
-
-            // Right side ascending: P2_R -> Pm_R -> P0_R
-            path.addCurve(
-                to: CGPoint(x: centerX + xWaist, y: yWaist),
-                control1: CGPoint(x: centerX + c2bX, y: c2bY),
-                control2: CGPoint(x: centerX + xWaist, y: c2aY)
-            )
-            path.addCurve(
-                to: CGPoint(x: centerX + xTop, y: yTop),
-                control1: CGPoint(x: centerX + xWaist, y: c1bY),
-                control2: CGPoint(x: centerX + c1aX, y: yTop)
-            )
-        }
-
-        path.addLine(to: CGPoint(x: centerX + xTop, y: yTop - 3.0))
+        path.move(to: CGPoint(x: centerX - notchHalfWidth - topRadius, y: 0))
+        path.addLine(to: CGPoint(x: centerX + notchHalfWidth + topRadius, y: 0))
+        path.addQuadCurve(
+            to: CGPoint(x: centerX + notchHalfWidth, y: topRadius),
+            control: CGPoint(x: centerX + notchHalfWidth, y: 0)
+        )
+        path.addLine(to: CGPoint(x: centerX + CGFloat(chain[0].x), y: CGFloat(chain[0].y)))
+        appendHermiteChain(chain, centerX: centerX, closed: false, to: path)
+        path.addLine(to: CGPoint(x: centerX - notchHalfWidth, y: topRadius))
+        path.addQuadCurve(
+            to: CGPoint(x: centerX - notchHalfWidth - topRadius, y: 0),
+            control: CGPoint(x: centerX - notchHalfWidth, y: 0)
+        )
         path.closeSubpath()
         return path
+    }
+
+    private static func makeClosedContourPath(centerX: CGFloat, loop: [LiquidContourVertex]) -> CGPath {
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: centerX + CGFloat(loop[0].x), y: CGFloat(loop[0].y)))
+        appendHermiteChain(loop, centerX: centerX, closed: true, to: path)
+        path.closeSubpath()
+        return path
+    }
+
+    private static func appendHermiteChain(
+        _ vertices: [LiquidContourVertex],
+        centerX: CGFloat,
+        closed: Bool,
+        to path: CGMutablePath
+    ) {
+        let n = vertices.count
+        guard n >= 2 else { return }
+        let segCount = closed ? n : (n - 1)
+        for i in 0..<segCount {
+            let p0 = vertices[i]
+            let p1 = vertices[(i + 1) % n]
+            let h = hypot(p1.x - p0.x, p1.y - p0.y) * (1.0 / 3.0)
+            path.addCurve(
+                to: CGPoint(x: centerX + CGFloat(p1.x), y: CGFloat(p1.y)),
+                control1: CGPoint(x: centerX + CGFloat(p0.x + p0.tx * h), y: CGFloat(p0.y + p0.ty * h)),
+                control2: CGPoint(x: centerX + CGFloat(p1.x - p1.tx * h), y: CGFloat(p1.y - p1.ty * h))
+            )
+        }
     }
 
     // MARK: - Hit Testing, Jelly Hover Tracking & Clicks

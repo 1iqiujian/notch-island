@@ -154,27 +154,29 @@ struct NotchIslandSpecsRunner {
 
         let dampedOffset = MotionCurves.rubberband(10, limit: 7)
         check("Rubberband resists smoothly inside its bound", dampedOffset > 0 && dampedOffset < 7)
-        check("Metaball bridge narrows with gap and pinches off cleanly",
-              (MotionCurves.metaballNeckHalfHeight(gap: 0, bubbleHeight: 26) ?? 0)
-                  > (MotionCurves.metaballNeckHalfHeight(gap: 5, bubbleHeight: 26) ?? 0)
-                  && MotionCurves.metaballNeckHalfHeight(gap: 9, bubbleHeight: 26) == nil)
-        let bridgeSubmerged = LiquidBridgeProfile.compute(gap: -0.001, bubbleWidth: 110)
-        let bridgeTouch = LiquidBridgeProfile.compute(gap: 0.001, bubbleWidth: 110)
-        let bridgeMid = LiquidBridgeProfile.compute(gap: 3.5, bubbleWidth: 110)
-        let bridgeNearSnap = LiquidBridgeProfile.compute(gap: 7.7, bubbleWidth: 110)
-        let bridgeNarrow = LiquidBridgeProfile.compute(gap: 2.0, bubbleWidth: 54)
-        check("Capillary bridge is C0-continuous across gap=0, pinches monotonically, tapers opacity before snap, and detaches cleanly",
-              bridgeSubmerged != nil && bridgeTouch != nil && bridgeMid != nil && bridgeNearSnap != nil && bridgeNarrow != nil
-                  && bridgeSubmerged!.isSubmerged && !bridgeTouch!.isSubmerged
-                  && abs(bridgeSubmerged!.xTop - bridgeTouch!.xTop) < 0.05
-                  && abs(bridgeSubmerged!.xAttach - bridgeTouch!.xAttach) < 0.05
-                  && abs(bridgeSubmerged!.yAttachOffset - bridgeTouch!.yAttachOffset) < 0.05
-                  && bridgeTouch!.neckHalfWidth > bridgeMid!.neckHalfWidth
-                  && bridgeMid!.neckHalfWidth > bridgeNearSnap!.neckHalfWidth
-                  && bridgeTouch!.opacity == 1.0 && bridgeNearSnap!.opacity < 0.6
-                  && bridgeNarrow!.xAttach <= 27.0 && bridgeNarrow!.xTop <= 80.0
-                  && LiquidBridgeProfile.compute(gap: 8.1, bubbleWidth: 110) == nil
-                  && LiquidBridgeProfile.compute(gap: -25.8, bubbleWidth: 110) == nil)
+
+        let liquidSolver = LiquidFieldSolver()
+        let submergedSol = liquidSolver.solve(LiquidFieldParams(
+            notchHalfWidth: 92.5, notchHeight: 33, notchTopRadius: 8, notchBottomRadius: 11,
+            bubbleFlatHalf: 4, bubbleCenterY: 31, bubbleRadius: 12, hasBubble: true,
+            smoothRadius: 18, neckFocus: 16
+        ))
+        let connectedNeckSol = liquidSolver.solve(LiquidFieldParams(
+            notchHalfWidth: 92.5, notchHeight: 33, notchTopRadius: 8, notchBottomRadius: 11,
+            bubbleFlatHalf: 14, bubbleCenterY: 50, bubbleRadius: 13, hasBubble: true,
+            smoothRadius: 18, neckFocus: 18
+        ))
+        let detachedSol = liquidSolver.solve(LiquidFieldParams(
+            notchHalfWidth: 92.5, notchHeight: 33, notchTopRadius: 8, notchBottomRadius: 11,
+            bubbleFlatHalf: 40, bubbleCenterY: 53.5, bubbleRadius: 13, hasBubble: true,
+            smoothRadius: 8, neckFocus: 36
+        ))
+        check("C2 liquid SDF solver stays a single unified loop while merging/necking and splits cleanly across the saddle",
+              submergedSol.isConnected && submergedSol.detachedLoop == nil && submergedSol.notchChain.count >= 20
+                  && connectedNeckSol.isConnected && connectedNeckSol.detachedLoop == nil && connectedNeckSol.notchChain.count >= 24
+                  && !detachedSol.isConnected && (detachedSol.detachedLoop?.count ?? 0) >= 16
+                  && abs((submergedSol.notchChain.first?.x ?? 0) - 92.5) < 0.25
+                  && abs((submergedSol.notchChain.last?.x ?? 0) + 92.5) < 0.25)
 
         // Weighted LIS minimal right-bar reorder planner specs
         let statsID = StatusEntryID(bundleIdentifier: "eu.exelban.Stats", appName: "Stats", axIdentifier: "", itemIndex: 0)

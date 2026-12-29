@@ -37,10 +37,8 @@ protocol StatusEntryInteracting {
 /// Manages the native macOS `NSStatusItem` invisible wide-spacer separator that hides icons
 /// to its left behind the notch (0% color mismatch, 0 Screen Recording, 0 purple dot).
 protocol MenuBarSeparating: AnyObject {
-    var isHidingLeftItems: Bool { get }
-    var onToggleArrangeMode: (@MainActor () -> Void)? { get set }
     var onRequestContextMenu: (@MainActor () -> NSMenu?)? { get set }
-    func start()
+    func start(onPositioned: @escaping @MainActor () -> Void)
     func setHidingLeftItems(_ hiding: Bool)
     /// Current screen-coordinate frame of the separator window (right edge marks the visible/hidden boundary).
     func currentSeparatorFrame() -> CGRect?
@@ -62,7 +60,6 @@ protocol NotificationBadgeReading {
 /// and drive volume, built-in display brightness, and keyboard backlight cleanly.
 protocol SystemHUDIntercepting: AnyObject {
     var onHUDEvent: (@MainActor (HUDEvent) -> Void)? { get set }
-    var isRunning: Bool { get }
     func startIfPossible() -> Bool
     func toggleVolumeMute() -> HUDEvent?
     func stop()
@@ -77,13 +74,6 @@ protocol FileShelfManaging: AnyObject {
     func thumbnail(for url: URL, size: CGSize) -> NSImage
     func shareViaAirDrop(_ urls: [URL], from view: NSView) -> Bool
     func cleanupEphemeralFiles(except retainedPaths: Set<String>)
-    func stop()
-}
-
-/// Registers the global Arrange Mode shortcut (Option + Command + B).
-protocol GlobalShortcutMonitoring: AnyObject {
-    var onToggleOverlayBypass: (@MainActor () -> Void)? { get set }
-    func start()
     func stop()
 }
 

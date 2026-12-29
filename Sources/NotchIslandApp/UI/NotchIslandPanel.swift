@@ -31,6 +31,9 @@ final class NotchIslandPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .ignoresCycle, .stationary]
         title = "NotchIsland"
         contentView = canvasView
+        canvasView.onAnimationSettled = { [weak self] in
+            self?.tightenFrameIfCollapsedAndSettled()
+        }
     }
 
     override var canBecomeKey: Bool { false }
@@ -106,10 +109,6 @@ final class NotchIslandPanel: NSPanel {
             setFrame(desiredFrame, display: true)
         }
 
-        canvasView.onAnimationSettled = { [weak self] in
-            self?.tightenFrameIfCollapsedAndSettled()
-        }
-
         canvasView.syncState(
             geometry: geometry,
             windowMinX: desiredFrame.minX,
@@ -131,10 +130,9 @@ final class NotchIslandPanel: NSPanel {
               !canvasView.isExpandedVisualState,
               isVisible
         else { return }
-        let effectiveBubble = lastBubble ?? (canvasView.isShowingBubbleVisualState ? lastBubble : nil)
         let tightFrame = Self.computePanelFrame(
             geometry: geometry,
-            bubble: effectiveBubble,
+            bubble: lastBubble,
             preferredDrawerWidth: lastDrawerWidth,
             preferredDrawerHeight: lastDrawerHeight,
             tightCollapsed: true

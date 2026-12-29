@@ -5,9 +5,6 @@ import ImageIO
 final class FileShelfService: FileShelfManaging {
     var onAutoCapturedFile: (@MainActor (URL) -> Void)?
 
-    private static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "webp", "tiff", "gif"]
-    private static let screenshotNames = ["截屏", "屏幕快照", "Screenshot", "Screen Shot"]
-    private static let screenshotAttribute = "com.apple.metadata:kMDItemIsScreenCapture"
     private let files = FileManager.default
     private let thumbnails = NSCache<NSString, NSImage>()
     private let cacheDirectory = FileManager.default.temporaryDirectory
@@ -18,6 +15,11 @@ final class FileShelfService: FileShelfManaging {
     private var screenshotScan: Task<Void, Never>?
     private var seenScreenshotPaths: Set<String> = []
     private var screenshotGeneration = 0
+
+    init() {
+        thumbnails.countLimit = 24
+        thumbnails.totalCostLimit = 8 * 1024 * 1024
+    }
 
     func cacheEphemeralImage(_ image: NSImage, suggestedName: String) -> URL? {
         guard let tiff = image.tiffRepresentation,
@@ -42,7 +44,7 @@ final class FileShelfService: FileShelfManaging {
 
     func thumbnail(for url: URL, size: CGSize) -> NSImage {
         let dimension = max(size.width, size.height)
-        if Self.imageExtensions.contains(url.pathExtension.lowercased()), dimension.isFinite, dimension > 0 {
+        if ScreenshotScanner.imageExtensions.contains(url.pathExtension.lowercased()), dimension.isFinite, dimension > 0 {
             let scale = NSScreen.main?.backingScaleFactor ?? 2
             let pixels = Int(min((dimension * scale).rounded(.up), 4096))
             let path = url.standardizedFileURL.path
@@ -58,7 +60,7 @@ final class FileShelfService: FileShelfManaging {
             if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
                 let image = NSImage(cgImage: thumbnail, size: .zero)
-                thumbnails.setObject(image, forKey: key)
+                thumbnails.setObject(image, forKey: key, cost: thumbnail.bytesPerRow * thumbnail.height)
                 return image
             }
         }
@@ -91,7 +93,7 @@ final class FileShelfService: FileShelfManaging {
         // Perform initial Desktop directory listing & open() off the main thread so a macOS TCC
         // Desktop-folder confirmation dialog can never freeze app startup or window presentation.
         screenshotSetupTask = Task(priority: .utility) { [weak self] in
-            let setup = await ScreenshotDirectoryOpener.openDirectory(directory)
+            let setup = await ScreenshotScanner.openDirectory(directory)
             guard !Task.isCancelled, let self, self.screenshotGeneration == expectedGen else {
                 if let fd = setup?.descriptor, fd >= 0 { close(fd) }
                 return
@@ -132,39 +134,22 @@ final class FileShelfService: FileShelfManaging {
 
     private func scheduleScreenshotScan(in directory: URL, since started: Date) {
         screenshotScan?.cancel()
-        screenshotScan = Task { [weak self] in
+        screenshotScan = Task(priority: .utility) { [weak self] in
             do {
                 try await Task.sleep(for: .milliseconds(350))
             } catch {
                 return
             }
+            guard !Task.isCancelled, let seenPaths = self?.seenScreenshotPaths else { return }
+            let screenshots = await ScreenshotScanner.scan(in: directory, since: started, excluding: seenPaths)
             guard !Task.isCancelled, let self else { return }
             self.screenshotScan = nil
-            self.scanScreenshots(in: directory, since: started)
-        }
-    }
-
-    private func scanScreenshots(in directory: URL, since started: Date) {
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .creationDateKey]
-        guard let urls = try? files.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
-        ) else { return }
-        let now = Date.now
-        let oldest = max(started, now.addingTimeInterval(-15))
-        for original in urls {
-            guard screenshotWatcher != nil else { return }
-            let url = original.standardizedFileURL
-            let name = url.lastPathComponent
-            guard !name.hasPrefix("."), !seenScreenshotPaths.contains(url.path),
-                  Self.imageExtensions.contains(url.pathExtension.lowercased()),
-                  let values = try? original.resourceValues(forKeys: keys),
-                  values.isRegularFile == true, let created = values.creationDate,
-                  created >= oldest, created <= now,
-                  Self.screenshotNames.contains(where: { name.localizedCaseInsensitiveContains($0) })
-                    || getxattr(url.path, Self.screenshotAttribute, nil, 0, 0, XATTR_NOFOLLOW) >= 0
-            else { continue }
-            seenScreenshotPaths.insert(url.path)
-            onAutoCapturedFile?(url)
+            for url in screenshots {
+                guard self.screenshotWatcher != nil else { return }
+                if self.seenScreenshotPaths.insert(url.path).inserted {
+                    self.onAutoCapturedFile?(url)
+                }
+            }
         }
     }
 
@@ -202,7 +187,11 @@ final class FileShelfService: FileShelfManaging {
     }
 }
 
-private nonisolated enum ScreenshotDirectoryOpener {
+private nonisolated enum ScreenshotScanner {
+    static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "webp", "tiff", "gif"]
+    private static let screenshotNames = ["截屏", "屏幕快照", "Screenshot", "Screen Shot"]
+    private static let screenshotAttribute = "com.apple.metadata:kMDItemIsScreenCapture"
+
     struct OpenedDirectory: Sendable {
         let descriptor: Int32
         let existingPaths: Set<String>
@@ -221,5 +210,31 @@ private nonisolated enum ScreenshotDirectoryOpener {
             descriptor: descriptor,
             existingPaths: Set(existing.map { $0.standardizedFileURL.path })
         )
+    }
+
+    @concurrent
+    static func scan(in directory: URL, since started: Date, excluding seenPaths: Set<String>) async -> [URL] {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .creationDateKey]
+        guard !Task.isCancelled, let urls = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
+        ) else { return [] }
+        let now = Date.now
+        let oldest = max(started, now.addingTimeInterval(-15))
+        var matches: [URL] = []
+        for original in urls {
+            guard !Task.isCancelled else { return [] }
+            guard imageExtensions.contains(original.pathExtension.lowercased()) else { continue }
+            let url = original.standardizedFileURL
+            let name = url.lastPathComponent
+            guard !name.hasPrefix("."), !seenPaths.contains(url.path),
+                  let values = try? original.resourceValues(forKeys: keys),
+                  values.isRegularFile == true, let created = values.creationDate,
+                  created >= oldest, created <= now,
+                  screenshotNames.contains(where: { name.localizedCaseInsensitiveContains($0) })
+                    || getxattr(url.path, screenshotAttribute, nil, 0, 0, XATTR_NOFOLLOW) >= 0
+            else { continue }
+            matches.append(url)
+        }
+        return matches
     }
 }

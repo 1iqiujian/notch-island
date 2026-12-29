@@ -51,11 +51,15 @@ BIN_DIRECTORY=$(swift build "${SWIFTPM_OPTIONS[@]}" --configuration release --ar
 mkdir -p "$DIST_DIR"
 BUILD_STAGING=$(mktemp -d "$DIST_DIR/.notchisland-build.XXXXXX")
 STAGED_APP="$BUILD_STAGING/NotchIsland.app"
-mkdir -p "$STAGED_APP/Contents/MacOS"
+mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources"
 cp "$BIN_DIRECTORY/NotchIsland" "$STAGED_APP/Contents/MacOS/NotchIsland"
 cp "$BIN_DIRECTORY/notch-ctl" "$STAGED_APP/Contents/MacOS/notch-ctl"
+strip -x "$STAGED_APP/Contents/MacOS/NotchIsland" "$STAGED_APP/Contents/MacOS/notch-ctl"
 chmod 755 "$STAGED_APP/Contents/MacOS/notch-ctl"
 cp "$PROJECT_ROOT/Resources/Info.plist" "$STAGED_APP/Contents/Info.plist"
+if [[ -f "$PROJECT_ROOT/Resources/AppIcon.icns" ]]; then
+    cp "$PROJECT_ROOT/Resources/AppIcon.icns" "$STAGED_APP/Contents/Resources/AppIcon.icns"
+fi
 plutil -lint "$STAGED_APP/Contents/Info.plist"
 
 SIGN_IDENTITY="${NOTCHISLAND_SIGN_IDENTITY:--}"

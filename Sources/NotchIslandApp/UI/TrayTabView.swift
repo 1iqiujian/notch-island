@@ -10,6 +10,12 @@ struct TrayTabView: View {
     static let slotHeight: CGFloat = 36
     static let horizontalSpacing: CGFloat = 6
     static let verticalSpacing: CGFloat = 6
+    private static let settingRowHeight: CGFloat = 25
+    private static let settingsActionHeight: CGFloat = 22
+    private static let settingsSpacing: CGFloat = 5
+    private static let settingsVerticalPadding: CGFloat = 5
+    static let preferencesHeight = 3 * settingRowHeight + settingsActionHeight
+        + 3 * settingsSpacing + 2 * settingsVerticalPadding
 
     let controller: NotchIslandController
     @State private var isRightBarTargeted = false
@@ -272,32 +278,21 @@ struct TrayTabView: View {
 
     /// Clean preferences-only panel (permissions live in the dedicated standalone onboarding window).
     private var preferencesView: some View {
-        VStack(spacing: 7) {
-            HStack(spacing: 10) {
-                VStack(spacing: 6.5) {
-                    settingToggleRow(
-                        title: "右栏整理模式（临时显示全部）",
-                        isOn: controller.isArrangeMode
-                    ) { controller.toggleArrangeMode() }
+        VStack(spacing: Self.settingsSpacing) {
+            settingToggleRow(
+                title: "音量/亮度 HUD 接管",
+                isOn: controller.state.isHUDInterceptionEnabled
+            ) { controller.toggleHUDInterception() }
 
-                    settingToggleRow(
-                        title: "音量/亮度 HUD 接管",
-                        isOn: controller.state.isHUDInterceptionEnabled
-                    ) { controller.toggleHUDInterception() }
-                }
+            settingToggleRow(
+                title: "自动收录最新系统截图",
+                isOn: controller.state.autoCaptureScreenshots
+            ) { controller.toggleAutoCaptureScreenshots() }
 
-                VStack(spacing: 6.5) {
-                    settingToggleRow(
-                        title: "自动收录最新系统截图",
-                        isOn: controller.state.autoCaptureScreenshots
-                    ) { controller.toggleAutoCaptureScreenshots() }
-
-                    settingToggleRow(
-                        title: "登录时启动",
-                        isOn: controller.isLaunchAtLoginEnabled
-                    ) { controller.toggleLaunchAtLogin() }
-                }
-            }
+            settingToggleRow(
+                title: "登录时启动",
+                isOn: controller.isLaunchAtLoginEnabled
+            ) { controller.toggleLaunchAtLogin() }
 
             HStack(spacing: 6) {
                 actionPill("权限配置弹窗…") { controller.presentPermissionOnboarding() }
@@ -309,10 +304,10 @@ struct TrayTabView: View {
                 Spacer(minLength: 0)
                 actionPill("退出应用") { controller.quitApp() }
             }
-            .padding(.top, 2)
+            .frame(height: Self.settingsActionHeight)
         }
         .padding(.horizontal, 22)
-        .padding(.vertical, 6)
+        .padding(.vertical, Self.settingsVerticalPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
@@ -336,7 +331,7 @@ struct TrayTabView: View {
                     .animation(.spring(response: 0.22, dampingFraction: 0.85), value: isOn)
             }
             .padding(.horizontal, 9)
-            .padding(.vertical, 6)
+            .frame(height: Self.settingRowHeight)
             .background(Color.white.opacity(0.06), in: .rect(cornerRadius: 9))
         }
         .buttonStyle(.plain)
@@ -364,7 +359,6 @@ struct StatusItemFlowLayout: Layout {
         var cursorX: CGFloat = 0
         var cursorY: CGFloat = 0
         var rowHeight: CGFloat = 0
-        var usedWidth: CGFloat = 0
 
         for subview in subviews {
             let size = subview.sizeThatFits(.unspecified)
@@ -374,7 +368,6 @@ struct StatusItemFlowLayout: Layout {
                 rowHeight = 0
             }
             cursorX += size.width
-            usedWidth = max(usedWidth, cursorX)
             cursorX += horizontalSpacing
             rowHeight = max(rowHeight, size.height)
         }

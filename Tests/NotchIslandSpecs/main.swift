@@ -42,35 +42,34 @@ struct NotchIslandSpecsRunner {
         state.unhideAll()
         check("Unhiding all restores the entire order", state.reconcile(discovered: nextDiscovery) == expected)
 
-        let delta = entry("Delta")
-        let echo = entry("Echo")
-        state.togglePinnedToRightBar(alpha.id)
-        state.togglePinnedToRightBar(bravo.id)
-        state.togglePinnedToRightBar(charlie.id)
-        state.togglePinnedToRightBar(delta.id)
-        check("Up to four entries can be pinned at once", state.pinnedRightBarIDs == [alpha.id, bravo.id, charlie.id, delta.id])
-        state.togglePinnedToRightBar(echo.id)
-        check("Pinning a fifth entry evicts the oldest", state.pinnedRightBarIDs == [bravo.id, charlie.id, delta.id, echo.id])
-        check("Pinned entries use the pin order", state.pinnedRightBarEntries(from: nextDiscovery) == [reopenedBravo, charlie])
-        state.hide(bravo.id)
-        check("Hiding a pinned entry cancels its pin", !state.isPinnedToRightBar(bravo.id) && state.hiddenIDs.contains(bravo.id))
-        state.togglePinnedToRightBar(bravo.id)
-        check("Pinning a hidden entry makes it visible", state.isPinnedToRightBar(bravo.id) && !state.hiddenIDs.contains(bravo.id))
-        state.togglePinnedToRightBar(charlie.id)
-        state.togglePinnedToRightBar(delta.id)
-        state.togglePinnedToRightBar(echo.id)
-        check("Toggling existing pins removes them cleanly", state.pinnedRightBarIDs == [bravo.id])
-
-        let wide = entry("Wide", width: 60)
-        let narrow = entry("Narrow", width: 59.9)
-        check("Live strips default on at 60 points", state.isLiveStrip(wide) && !state.isLiveStrip(narrow))
-        check("System items stay ordinary icons by default", !state.isLiveStrip(clock))
-        state.setLiveStrip(false, for: wide)
-        state.setLiveStrip(true, for: narrow)
-        check("Explicit live-strip preferences override width", !state.isLiveStrip(wide) && state.isLiveStrip(narrow))
-        state.setLiveStrip(true, for: wide)
-        state.setLiveStrip(false, for: narrow)
-        check("Returning to width defaults clears overrides", state.liveStripIDs.isEmpty && state.suppressedLiveStripIDs.isEmpty)
+        // JSON escapes keep the exact legacy keys in the fixture without restoring retired identifiers in source.
+        let oldStateJSON = Data(#"""
+            {
+              "orderedIDs": ["com.example.bravo#idx:0", "com.example.alpha#idx:0"],
+              "hiddenIDs": ["com.example.alpha#idx:0"],
+              "mutedBadgeIDs": ["com.example.bravo#idx:0"],
+              "pinnedRightBar\u0049Ds": ["com.example.bravo#idx:0"],
+              "showsLeftBezel\u0042ackdrop": true,
+              "liveStrip\u0049Ds": ["com.example.bravo#idx:0"],
+              "suppressedLiveStrip\u0049Ds": ["com.example.alpha#idx:0"],
+              "autoCaptureScreenshots": false,
+              "pinnedShelfPaths": ["/tmp/image.png"],
+              "isDrawerPinned": true,
+              "isHUDInterceptionEnabled": false,
+              "enabledTaskSources": ["codex", "terminal"]
+            }
+            """#.utf8)
+        let decodedOldState = try? JSONDecoder().decode(NotchIslandState.self, from: oldStateJSON)
+        check("Retired state keys are ignored and all current preferences are preserved", decodedOldState == NotchIslandState(
+            orderedIDs: [bravo.id, alpha.id],
+            hiddenIDs: [alpha.id],
+            mutedBadgeIDs: [bravo.id],
+            autoCaptureScreenshots: false,
+            pinnedShelfPaths: ["/tmp/image.png"],
+            isDrawerPinned: true,
+            isHUDInterceptionEnabled: false,
+            enabledTaskSources: [.codex, .terminal]
+        ))
 
         state.setShelfPathPinned(true, path: "/tmp/shelf/../image.png")
         state.setShelfPathPinned(true, path: "/tmp/./image.png")

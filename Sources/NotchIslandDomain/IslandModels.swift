@@ -107,11 +107,6 @@ public struct UnreadSummary: Equatable, Sendable {
     }
 }
 
-public enum CompactActivity: Equatable, Sendable {
-    case hud(HUDEvent)
-    case unread(UnreadSummary)
-}
-
 public enum ShelfItemOrigin: String, Codable, Equatable, Sendable {
     case droppedFile
     case autoScreenshot

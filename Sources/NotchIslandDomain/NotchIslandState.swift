@@ -1,19 +1,10 @@
 import Foundation
 
-/// Persisted user state for Notch Island covering Stable Order, Hidden List,
-/// Pinned Right-Bar Items, Live Strip overrides, and behavioral toggles.
+/// Persists tray order, hidden and muted items, shelf pins, and user preferences.
 public struct NotchIslandState: Codable, Equatable, Sendable {
-    public static let maxPinnedRightBarItems = 4
-
     public var orderedIDs: [StatusEntryID]
     public var hiddenIDs: Set<StatusEntryID>
     public var mutedBadgeIDs: Set<StatusEntryID>
-    public var liveStripIDs: Set<StatusEntryID>
-    public var suppressedLiveStripIDs: Set<StatusEntryID>
-    /// Up to 2 third-party Status Entries pinned permanently into the Rewritten Status Bar.
-    public var pinnedRightBarIDs: [StatusEntryID]
-    /// Optional TopNotch-style pure-black backdrop behind the left App Menu Zone.
-    public var showsLeftBezelBackdrop: Bool
     /// Automatically capture freshly created macOS screenshots into the File Shelf.
     public var autoCaptureScreenshots: Bool
     /// File paths explicitly pinned inside the File Shelf so they survive app restarts.
@@ -29,10 +20,6 @@ public struct NotchIslandState: Codable, Equatable, Sendable {
         orderedIDs: [StatusEntryID] = [],
         hiddenIDs: Set<StatusEntryID> = [],
         mutedBadgeIDs: Set<StatusEntryID> = [],
-        liveStripIDs: Set<StatusEntryID> = [],
-        suppressedLiveStripIDs: Set<StatusEntryID> = [],
-        pinnedRightBarIDs: [StatusEntryID] = [],
-        showsLeftBezelBackdrop: Bool = false,
         autoCaptureScreenshots: Bool = true,
         pinnedShelfPaths: [String] = [],
         isDrawerPinned: Bool = false,
@@ -42,10 +29,6 @@ public struct NotchIslandState: Codable, Equatable, Sendable {
         self.orderedIDs = orderedIDs
         self.hiddenIDs = hiddenIDs
         self.mutedBadgeIDs = mutedBadgeIDs
-        self.liveStripIDs = liveStripIDs
-        self.suppressedLiveStripIDs = suppressedLiveStripIDs
-        self.pinnedRightBarIDs = Array(pinnedRightBarIDs.prefix(Self.maxPinnedRightBarItems))
-        self.showsLeftBezelBackdrop = showsLeftBezelBackdrop
         self.autoCaptureScreenshots = autoCaptureScreenshots
         self.pinnedShelfPaths = pinnedShelfPaths
         self.isDrawerPinned = isDrawerPinned
@@ -58,11 +41,6 @@ public struct NotchIslandState: Codable, Equatable, Sendable {
         self.orderedIDs = try c.decodeIfPresent([StatusEntryID].self, forKey: .orderedIDs) ?? []
         self.hiddenIDs = try c.decodeIfPresent(Set<StatusEntryID>.self, forKey: .hiddenIDs) ?? []
         self.mutedBadgeIDs = try c.decodeIfPresent(Set<StatusEntryID>.self, forKey: .mutedBadgeIDs) ?? []
-        self.liveStripIDs = try c.decodeIfPresent(Set<StatusEntryID>.self, forKey: .liveStripIDs) ?? []
-        self.suppressedLiveStripIDs = try c.decodeIfPresent(Set<StatusEntryID>.self, forKey: .suppressedLiveStripIDs) ?? []
-        let rawPinned = try c.decodeIfPresent([StatusEntryID].self, forKey: .pinnedRightBarIDs) ?? []
-        self.pinnedRightBarIDs = Array(rawPinned.prefix(Self.maxPinnedRightBarItems))
-        self.showsLeftBezelBackdrop = try c.decodeIfPresent(Bool.self, forKey: .showsLeftBezelBackdrop) ?? false
         self.autoCaptureScreenshots = try c.decodeIfPresent(Bool.self, forKey: .autoCaptureScreenshots) ?? true
         self.pinnedShelfPaths = try c.decodeIfPresent([String].self, forKey: .pinnedShelfPaths) ?? []
         self.isDrawerPinned = try c.decodeIfPresent(Bool.self, forKey: .isDrawerPinned) ?? false
@@ -91,43 +69,6 @@ public struct NotchIslandState: Codable, Equatable, Sendable {
             mutedBadgeIDs.insert(id)
         } else {
             mutedBadgeIDs.remove(id)
-        }
-    }
-
-    public func isLiveStrip(_ entry: StatusEntry) -> Bool {
-        if liveStripIDs.contains(entry.id) { return true }
-        if suppressedLiveStripIDs.contains(entry.id) { return false }
-        return entry.isDefaultLiveStrip
-    }
-
-    public mutating func setLiveStrip(_ enabled: Bool, for entry: StatusEntry) {
-        if enabled {
-            suppressedLiveStripIDs.remove(entry.id)
-            if !entry.isDefaultLiveStrip {
-                liveStripIDs.insert(entry.id)
-            }
-        } else {
-            liveStripIDs.remove(entry.id)
-            if entry.isDefaultLiveStrip {
-                suppressedLiveStripIDs.insert(entry.id)
-            }
-        }
-    }
-
-    public func isPinnedToRightBar(_ id: StatusEntryID) -> Bool {
-        pinnedRightBarIDs.contains(id)
-    }
-
-    /// Toggles pinning of a third-party entry into the Rewritten Status Bar (FIFO capped at 2).
-    public mutating func togglePinnedToRightBar(_ id: StatusEntryID) {
-        if let idx = pinnedRightBarIDs.firstIndex(of: id) {
-            pinnedRightBarIDs.remove(at: idx)
-        } else {
-            hiddenIDs.remove(id)
-            if pinnedRightBarIDs.count >= Self.maxPinnedRightBarItems {
-                pinnedRightBarIDs.removeFirst()
-            }
-            pinnedRightBarIDs.append(id)
         }
     }
 
@@ -162,11 +103,6 @@ public struct NotchIslandState: Codable, Equatable, Sendable {
         }
     }
 
-    public func pinnedRightBarEntries(from visible: [StatusEntry]) -> [StatusEntry] {
-        let byID = Dictionary(visible.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
-        return pinnedRightBarIDs.compactMap { byID[$0] }
-    }
-
     public mutating func moveEntry(fromID sourceID: StatusEntryID, toID destinationID: StatusEntryID) {
         guard sourceID != destinationID,
               let fromIndex = orderedIDs.firstIndex(of: sourceID),
@@ -180,7 +116,6 @@ public struct NotchIslandState: Codable, Equatable, Sendable {
 
     public mutating func hide(_ id: StatusEntryID) {
         hiddenIDs.insert(id)
-        pinnedRightBarIDs.removeAll { $0 == id }
     }
 
     public mutating func unhide(_ id: StatusEntryID) {

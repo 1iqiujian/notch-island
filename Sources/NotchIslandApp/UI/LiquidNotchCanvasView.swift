@@ -75,7 +75,17 @@ final class LiquidNotchCanvasView: NSView {
     private var liveNotchHitRect: CGRect = .zero
     private var liveBubbleHitRect: CGRect = .zero
     private var hoverTrackingArea: NSTrackingArea?
-    private var hasInitializedGeometry = false
+    private struct SyncState: Equatable {
+        let geometry: ActiveDisplayGeometry
+        let windowMinX: CGFloat
+        let expanded: Bool
+        let drawerWidth: CGFloat
+        let drawerHeight: CGFloat
+        let bubble: BuddingBubble?
+        let dragHovering: Bool
+    }
+
+    private var lastSyncState: SyncState?
 
     override var isFlipped: Bool { true }
 
@@ -176,6 +186,19 @@ final class LiquidNotchCanvasView: NSView {
         bubble: BuddingBubble?,
         dragHovering: Bool
     ) {
+        let next = SyncState(
+            geometry: geometry,
+            windowMinX: windowMinX,
+            expanded: expanded,
+            drawerWidth: drawerWidth,
+            drawerHeight: drawerHeight,
+            bubble: bubble,
+            dragHovering: dragHovering
+        )
+        guard lastSyncState != next || isAnimating else { return }
+        let isFirstSync = lastSyncState == nil
+        lastSyncState = next
+
         let nextNotchW = CGFloat(geometry.notchWidth)
         let nextBarH = CGFloat(geometry.barHeight)
         let geometryChanged = abs(nextNotchW - baseNotchWidth) > 0.5
@@ -224,8 +247,7 @@ final class LiquidNotchCanvasView: NSView {
             }
         }
 
-        if !hasInitializedGeometry || geometryChanged {
-            hasInitializedGeometry = true
+        if isFirstSync || geometryChanged {
             if !isExpanded {
                 widthSpring.snap(to: Double(collapsedBaseWidth))
                 heightSpring.snap(to: Double(baseBarHeight))

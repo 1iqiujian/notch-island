@@ -33,7 +33,10 @@ private nonisolated enum LaunchServicesBadgeWorker {
 
     @concurrent
     static func readBadges(for entries: [StatusEntry]) async -> [StatusEntryID: NotificationBadge] {
-        guard !Task.isCancelled, let symbols = Symbols.shared else { return [:] }
+        let targetPaths = Set(entries.compactMap(\.appBundlePath))
+        let targetBundleIDs = Set(entries.compactMap(\.bundleIdentifier).filter { !$0.isEmpty })
+        guard !Task.isCancelled, !targetPaths.isEmpty || !targetBundleIDs.isEmpty,
+              let symbols = Symbols.shared else { return [:] }
         let keys = ["LSBundlePath", "CFBundleIdentifier", "StatusLabel"] as CFArray
         guard let asns = symbols.copyRunning(-2)?.takeRetainedValue() as? [AnyObject] else { return [:] }
 
@@ -46,13 +49,18 @@ private nonisolated enum LaunchServicesBadgeWorker {
                   let statusDict = info["StatusLabel"] as? [String: Any],
                   let rawLabel = statusDict["label"] as? String
             else { continue }
+            let path = AppBundlePath.enclosingAppPath(info["LSBundlePath"] as? String)
+                .flatMap { targetPaths.contains($0) ? $0 : nil }
+            let bundleID = (info["CFBundleIdentifier"] as? String)
+                .flatMap { targetBundleIDs.contains($0) ? $0 : nil }
+            guard path != nil || bundleID != nil else { continue }
             let badge = NotificationBadge.parse(rawLabel)
             guard badge != .none else { continue }
 
-            if let path = AppBundlePath.enclosingAppPath(info["LSBundlePath"] as? String) {
+            if let path {
                 byAppPath[path] = merge(byAppPath[path], badge)
             }
-            if let bundleID = info["CFBundleIdentifier"] as? String, !bundleID.isEmpty {
+            if let bundleID {
                 byBundleID[bundleID] = merge(byBundleID[bundleID], badge)
             }
         }

@@ -16,24 +16,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         separatorService: MenuBarSeparatorService(),
         hudService: SystemHUDService(),
         fileShelfService: FileShelfService(),
-        shortcutService: GlobalShortcutService(),
         taskServer: TaskSocketServer(),
         taskHookService: TaskHookConfigService()
     )
 
     private var islandPanel: NotchIslandPanel?
-    private var permissionWindow: PermissionOnboardingWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let island = NotchIslandPanel(controller: controller)
-        let permissions = PermissionOnboardingWindow(controller: controller)
         self.islandPanel = island
-        self.permissionWindow = permissions
 
-        controller.connect(
-            islandPanel: island,
-            permissionWindow: permissions
-        )
+        controller.connect(islandPanel: island)
         controller.start()
     }
 

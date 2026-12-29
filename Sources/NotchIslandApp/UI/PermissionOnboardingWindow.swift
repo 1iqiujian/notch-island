@@ -6,7 +6,7 @@ import SwiftUI
 /// Accessibility permission is missing (zero Screen Recording permission needed!).
 /// Clicking「前往设置」opens Accessibility settings and smoothly docks this window directly
 /// beneath the System Settings window so the user can drag `NotchIsland.app` straight up into the list.
-final class PermissionOnboardingWindow: NSPanel {
+final class PermissionOnboardingWindow: NSPanel, NSWindowDelegate {
     private static let panelSize = CGSize(width: 400, height: 228)
     private weak var controller: NotchIslandController?
     private var dockTask: Task<Void, Never>?
@@ -29,6 +29,7 @@ final class PermissionOnboardingWindow: NSPanel {
         backgroundColor = NSColor(white: 0.08, alpha: 0.98)
         collectionBehavior = [.moveToActiveSpace, .ignoresCycle]
         title = "刘海灵动岛 · 辅助功能权限"
+        delegate = self
 
         let hosting = NSHostingView(rootView: PermissionOnboardingView(controller: controller, window: self))
         hosting.sizingOptions = []
@@ -49,18 +50,16 @@ final class PermissionOnboardingWindow: NSPanel {
             }
         }
         orderFrontRegardless()
-        controller?.startOnboardingPermissionPolling()
     }
 
     func dismissWindow() {
-        dockTask?.cancel()
-        dockTask = nil
-        orderOut(nil)
-        controller?.stopOnboardingPermissionPolling()
+        close()
     }
 
-    override func close() {
-        dismissWindow()
+    func windowWillClose(_ notification: Notification) {
+        dockTask?.cancel()
+        dockTask = nil
+        controller?.permissionWindowDidClose(self)
     }
 
     func openSettingsAndAutoDock(urlString: String) {
@@ -152,10 +151,11 @@ final class PermissionOnboardingWindow: NSPanel {
 }
 
 private struct PermissionOnboardingView: View {
-    let controller: NotchIslandController
+    weak var controller: NotchIslandController?
     weak var window: PermissionOnboardingWindow?
 
     var body: some View {
+        let isTrusted = controller?.isAccessibilityTrusted == true
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 Image(nsImage: NSWorkspace.shared.icon(forFile: Bundle.main.bundleURL.path))
@@ -175,9 +175,9 @@ private struct PermissionOnboardingView: View {
             .padding(.top, 6)
 
             HStack(spacing: 9) {
-                Image(systemName: controller.isAccessibilityTrusted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                Image(systemName: isTrusted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                     .font(.system(size: 15))
-                    .foregroundStyle(controller.isAccessibilityTrusted ? Color(red: 0.25, green: 0.88, blue: 0.48) : .orange)
+                    .foregroundStyle(isTrusted ? Color(red: 0.25, green: 0.88, blue: 0.48) : .orange)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("辅助功能")
@@ -191,7 +191,7 @@ private struct PermissionOnboardingView: View {
 
                 Spacer(minLength: 0)
 
-                if controller.isAccessibilityTrusted {
+                if isTrusted {
                     Text("已授权")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Color(red: 0.25, green: 0.88, blue: 0.48))
@@ -216,13 +216,13 @@ private struct PermissionOnboardingView: View {
             DraggableAppChip(
                 subtitle: "点「前往设置」后窗口会自动停靠到下方，按住往上拖入列表松手即可",
                 compact: false,
-                onRevealInFinder: { controller.revealAppInFinder() }
+                onRevealInFinder: { controller?.revealAppInFinder() }
             )
             .frame(height: 44)
 
             HStack(spacing: 8) {
                 Button("重新检测") {
-                    controller.refreshEntriesAsync(report: true)
+                    controller?.refreshEntriesAsync()
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11.5, weight: .medium))
@@ -233,7 +233,7 @@ private struct PermissionOnboardingView: View {
 
                 Spacer(minLength: 0)
 
-                Button(controller.isAccessibilityTrusted ? "完成" : "稍后配置") {
+                Button(isTrusted ? "完成" : "稍后配置") {
                     window?.dismissWindow()
                 }
                 .buttonStyle(.plain)

@@ -70,8 +70,6 @@ public struct MirroredMenuNode: Identifiable, Equatable, Sendable {
 }
 
 public struct StatusEntry: Identifiable, Equatable, Sendable {
-    public static let liveStripWidthThreshold: Double = 60
-
     public let id: StatusEntryID
     public let pid: Int32
     public let bundleIdentifier: String?
@@ -121,10 +119,6 @@ public struct StatusEntry: Identifiable, Equatable, Sendable {
             description: axDescription,
             appName: appName
         )
-    }
-
-    public var isDefaultLiveStrip: Bool {
-        !isSystemItem && frame.width >= Self.liveStripWidthThreshold
     }
 
     public var tooltipText: String {

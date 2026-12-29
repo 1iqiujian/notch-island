@@ -50,16 +50,17 @@ final class AccessibilityStatusService: StatusEntryInteracting {
     }
 
     private static func thumbnail(for icon: NSImage) -> NSImage {
-        let size = NSSize(width: 38, height: 38)
+        let size = NSSize(width: 24, height: 24)
+        let pixels = 48
         let image = NSImage(size: size)
         guard let bitmap = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: 76, pixelsHigh: 76, bitsPerSample: 8, samplesPerPixel: 4,
+            bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8, samplesPerPixel: 4,
             hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
         ), let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return image }
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = context
         context.imageInterpolation = .high
-        icon.draw(in: NSRect(x: 0, y: 0, width: 76, height: 76), from: .zero, operation: .copy, fraction: 1)
+        icon.draw(in: NSRect(x: 0, y: 0, width: pixels, height: pixels), from: .zero, operation: .copy, fraction: 1)
         NSGraphicsContext.restoreGraphicsState()
         bitmap.size = size
         image.addRepresentation(bitmap)

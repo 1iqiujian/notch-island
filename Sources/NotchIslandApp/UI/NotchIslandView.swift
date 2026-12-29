@@ -108,21 +108,13 @@ struct NotchDrawerContentView: View {
 
             HStack(spacing: 4) {
                 headerIconButton(
-                    "arrow.left.and.right",
-                    help: controller.isArrangeMode
-                        ? "完成右栏整理并收起隐藏图标 (⌥⌘B)"
-                        : "整理右栏 (⌥⌘B)：临时展开隐藏图标，按住 ⌘ 自由拖动至隔板两侧",
-                    active: controller.isArrangeMode
-                ) { controller.toggleArrangeMode() }
-
-                headerIconButton(
                     controller.state.isDrawerPinned ? "pin.fill" : "pin",
                     help: controller.state.isDrawerPinned ? "取消钉住" : "钉住抽屉保持展开",
                     active: controller.state.isDrawerPinned
                 ) { controller.toggleDrawerPinned() }
 
                 headerIconButton("arrow.clockwise", help: "刷新状态栏图标") {
-                    controller.refreshEntriesAsync(report: true)
+                    controller.refreshEntriesAsync()
                 }
 
                 headerIconButton(

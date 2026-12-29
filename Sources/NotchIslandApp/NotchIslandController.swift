@@ -16,9 +16,6 @@ final class NotchIslandController {
     private(set) var isAccessibilityTrusted = false
     private(set) var isRefreshing = false
     private(set) var isSettingsExpanded = false
-    /// When true, the native Menu Bar Separator shrinks to a subtle `|` handle so the user can freely
-    /// `⌘+Drag` any icon or Live Strip (Stats, Surge, etc.) to either side of the divider.
-    private(set) var isArrangeMode = false
     private(set) var isFullscreenHidden = false
     private(set) var isDragHoveringNotch = false
     private(set) var isMovingTopBarEntry = false
@@ -149,10 +146,6 @@ final class NotchIslandController {
         loginItemService.isEnabled
     }
 
-    var isHUDInterceptorRunning: Bool {
-        hudService.isRunning
-    }
-
     var isGridDragging: Bool {
         activeDraggedEntryID != nil
     }
@@ -169,7 +162,7 @@ final class NotchIslandController {
         switch islandState.activeTab ?? .tray {
         case .tray:
             if isSettingsExpanded {
-                bodyHeight = 114
+                bodyHeight = TrayTabView.preferencesHeight
             } else if !isAccessibilityTrusted {
                 bodyHeight = 52
             } else if visibleEntries.isEmpty {
@@ -235,14 +228,15 @@ final class NotchIslandController {
     @ObservationIgnored private let separatorService: any MenuBarSeparating
     @ObservationIgnored private let hudService: any SystemHUDIntercepting
     @ObservationIgnored private let fileShelfService: any FileShelfManaging
-    @ObservationIgnored private let shortcutService: any GlobalShortcutMonitoring
     @ObservationIgnored private let taskServer: any TaskEventServing
     @ObservationIgnored private let taskHookService: any TaskHookManaging
     @ObservationIgnored private let loginItemService = LoginItemService()
 
     @ObservationIgnored private weak var islandPanel: NotchIslandPanel?
-    @ObservationIgnored private weak var permissionWindow: PermissionOnboardingWindow?
+    @ObservationIgnored private var permissionWindow: PermissionOnboardingWindow?
 
+    private var cachedSeparatorRightX: Double?
+    @ObservationIgnored private var isSystemAsleep = false
     @ObservationIgnored private var discoveredEntries: [StatusEntry] = []
     @ObservationIgnored private var discoveryTask: Task<Void, Never>?
     @ObservationIgnored private var badgeMonitorTask: Task<Void, Never>?
@@ -265,13 +259,16 @@ final class NotchIslandController {
     @ObservationIgnored private var isTerminating = false
 
     @ObservationIgnored private lazy var workspaceMonitor = WorkspaceEventMonitor(
-        onChange: { [weak self] in self?.refreshEntriesAsync(report: false) },
+        onChange: { [weak self] in self?.refreshEntriesAsync() },
         onActivate: { [weak self] in
             self?.refreshActiveDisplayAndFullscreen()
             self?.refreshBadgesAsync()
         },
-        onSpaceOrAppearanceChange: { [weak self] in
+        onSpaceChange: { [weak self] in
             self?.refreshActiveDisplayAndFullscreen()
+        },
+        onSleepStateChange: { [weak self] asleep in
+            self?.handleSleepStateChange(asleep)
         }
     )
 
@@ -284,7 +281,6 @@ final class NotchIslandController {
         separatorService: any MenuBarSeparating,
         hudService: any SystemHUDIntercepting,
         fileShelfService: any FileShelfManaging,
-        shortcutService: any GlobalShortcutMonitoring,
         taskServer: any TaskEventServing,
         taskHookService: any TaskHookManaging
     ) {
@@ -294,7 +290,6 @@ final class NotchIslandController {
         self.separatorService = separatorService
         self.hudService = hudService
         self.fileShelfService = fileShelfService
-        self.shortcutService = shortcutService
         self.taskServer = taskServer
         self.taskHookService = taskHookService
 
@@ -319,33 +314,32 @@ final class NotchIslandController {
             return ShelfItem(fileURL: URL(fileURLWithPath: path), origin: .droppedFile, isPinned: true)
         }
 
-        separatorService.onToggleArrangeMode = { [weak self] in self?.toggleArrangeMode() }
         separatorService.onRequestContextMenu = { [weak self] in self?.makeQuickContextMenu() }
         hudService.onHUDEvent = { [weak self] event in self?.presentHUDEvent(event) }
         fileShelfService.onAutoCapturedFile = { [weak self] url in self?.handleAutoCapturedScreenshot(url) }
-        shortcutService.onToggleOverlayBypass = { [weak self] in self?.toggleArrangeMode() }
         taskServer.onTaskEvent = { [weak self] payload in self?.handleIncomingTaskEvent(payload) }
     }
 
-    func connect(
-        islandPanel: NotchIslandPanel,
-        permissionWindow: PermissionOnboardingWindow
-    ) {
+    func connect(islandPanel: NotchIslandPanel) {
         self.islandPanel = islandPanel
-        self.permissionWindow = permissionWindow
         syncWindows()
     }
 
     func start() {
         workspaceMonitor.start()
-        separatorService.start()
-        shortcutService.start()
+        separatorService.start { [weak self] in
+            guard let self else { return }
+            let previousBoundary = self.cachedSeparatorRightX
+            self.refreshSeparatorBoundaryCache()
+            if self.cachedSeparatorRightX != previousBoundary {
+                self.refreshBadgesAsync()
+            }
+        }
         refreshHookInstallStatus()
         taskServer.start()
-        refreshEntriesAsync(report: false)
+        refreshEntriesAsync()
         startBadgeMonitor()
         refreshActiveDisplayAndFullscreen(forceSync: true)
-        syncHUDInterceptor()
         fileShelfService.setAutoCaptureScreenshots(state.autoCaptureScreenshots)
         if !isAccessibilityTrusted {
             presentPermissionOnboarding()
@@ -353,8 +347,9 @@ final class NotchIslandController {
     }
 
     func handleScreenParametersChanged() {
+        refreshSeparatorBoundaryCache()
         refreshActiveDisplayAndFullscreen(forceSync: true)
-        refreshEntriesAsync(report: false)
+        refreshEntriesAsync()
     }
 
     func prepareToTerminate() async {
@@ -363,10 +358,9 @@ final class NotchIslandController {
         separatorService.stop()
         hudService.stop()
         fileShelfService.stop()
-        shortcutService.stop()
         taskServer.stop()
         stopOutsideClickMonitor()
-        stopOnboardingPermissionPolling()
+        permissionWindow?.dismissWindow()
         hudDismissTask?.cancel()
         taskBubbleExpireTask?.cancel()
         taskReaperTask?.cancel()
@@ -386,30 +380,21 @@ final class NotchIslandController {
         await statusService.waitForTemporaryRevealRestoration()
     }
 
-    // MARK: - Native Menu Bar Separator & Arrange Mode
+    // MARK: - Native Menu Bar Separator
 
-    func toggleArrangeMode() {
-        temporarySeparatorRestoreTask?.cancel()
-        temporarySeparatorRestoreTask = nil
-        isArrangeMode.toggle()
-        if isArrangeMode {
-            // Collapse the expanded drawer immediately so the entire right bar (848..1512)
-            // and the native `>` divider handle are 100% unobstructed for manual ⌘+Drag.
-            collapseNow()
-        }
-        separatorService.setHidingLeftItems(!isArrangeMode)
-        Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(220))
-            self?.refreshEntriesAsync(report: false)
+    private func refreshSeparatorBoundaryCache() {
+        let rightX = separatorService.currentSeparatorFrame().map { Double($0.maxX) }
+        if cachedSeparatorRightX != rightX {
+            cachedSeparatorRightX = rightX
         }
     }
 
-    func isEntryVisibleOnNativeRightBar(_ entry: StatusEntry) -> Bool {
+    private func isEntryVisibleOnNativeRightBar(_ entry: StatusEntry) -> Bool {
         guard !entry.isOccludedByNotch, entry.frame.y >= -4, entry.frame.y < activeDisplay.barHeight + 8 else {
             return false
         }
-        if let sepFrame = separatorService.currentSeparatorFrame() {
-            return entry.frame.x >= Double(sepFrame.maxX) - 10 && entry.frame.x >= activeDisplay.notchMaxX - 4
+        if let cachedSeparatorRightX {
+            return entry.frame.x >= cachedSeparatorRightX - 10 && entry.frame.x >= activeDisplay.notchMaxX - 4
         }
         return entry.frame.x >= activeDisplay.notchMaxX
     }
@@ -503,6 +488,7 @@ final class NotchIslandController {
             self.draftRightBarIDs = nil
             self.draftIslandIDs = nil
             self.discoveredEntries = finalDiscovery
+            self.refreshSeparatorBoundaryCache()
             self.reconcile()
 
             if let firstRelaunch = relaunchScheduled.first {
@@ -565,7 +551,7 @@ final class NotchIslandController {
             config.activates = false
             _ = try? await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
             try? await Task.sleep(for: .milliseconds(900))
-            self?.refreshEntriesAsync(report: false)
+            self?.refreshEntriesAsync()
         }
     }
 
@@ -594,6 +580,7 @@ final class NotchIslandController {
     }
 
     private func refreshActiveDisplayAndFullscreen(forceSync: Bool = false) {
+        guard !isSystemAsleep, !isTerminating else { return }
         var needsSync = forceSync
         if let screen = NotchWindowLayout.activeScreen() {
             let nextGeometry = NotchWindowLayout.geometry(for: screen)
@@ -619,7 +606,7 @@ final class NotchIslandController {
     }
 
     private func updateFullscreenPeekWatcher(active: Bool) {
-        guard active, !isTerminating else {
+        guard active, !isSystemAsleep, !isTerminating else {
             fullscreenPeekTask?.cancel()
             fullscreenPeekTask = nil
             return
@@ -627,15 +614,31 @@ final class NotchIslandController {
         guard fullscreenPeekTask == nil else { return }
         fullscreenPeekTask = Task { [weak self] in
             let clock = ContinuousClock()
-            while !Task.isCancelled, let self, !self.isTerminating {
+            while !Task.isCancelled {
                 do {
                     try await clock.sleep(for: .milliseconds(700))
                 } catch {
                     return
                 }
-                guard !Task.isCancelled, !self.isTerminating else { return }
+                guard !Task.isCancelled, let self else { return }
                 self.refreshActiveDisplayAndFullscreen()
             }
+        }
+    }
+
+    private func handleSleepStateChange(_ asleep: Bool) {
+        guard asleep != isSystemAsleep, !isTerminating else { return }
+        isSystemAsleep = asleep
+        if asleep {
+            badgeMonitorTask?.cancel()
+            badgeMonitorTask = nil
+            badgeRefreshTask?.cancel()
+            badgeRefreshTask = nil
+            updateFullscreenPeekWatcher(active: false)
+        } else {
+            refreshActiveDisplayAndFullscreen(forceSync: true)
+            startBadgeMonitor()
+            refreshBadgesAsync()
         }
     }
 
@@ -647,7 +650,8 @@ final class NotchIslandController {
         islandState = .expanded(targetTab)
         if !wasExpanded {
             ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(220)
-            refreshEntriesAsync(report: false)
+            refreshEntriesAsync()
+            refreshBadgesAsync()
             refreshHookInstallStatus()
             updateOutsideClickMonitor()
         }
@@ -864,8 +868,12 @@ final class NotchIslandController {
     }
 
     func toggleSettingsView() {
-        isSettingsExpanded.toggle()
-        syncWindows()
+        if isSettingsExpanded {
+            isSettingsExpanded = false
+            syncWindows()
+        } else {
+            openSettingsPanel()
+        }
     }
 
     func openSettingsPanel() {
@@ -897,48 +905,53 @@ final class NotchIslandController {
     }
 
     func presentPermissionOnboarding() {
-        isAccessibilityTrusted = statusService.isAccessibilityTrusted(promptIfNeeded: false)
+        if statusService.isAccessibilityTrusted(promptIfNeeded: false) != isAccessibilityTrusted {
+            refreshEntriesAsync()
+        }
+        if permissionWindow == nil {
+            permissionWindow = PermissionOnboardingWindow(controller: self)
+        }
         permissionWindow?.presentCenteredOrDocked()
+        startOnboardingPermissionPolling()
     }
 
-    func startOnboardingPermissionPolling() {
+    private func startOnboardingPermissionPolling() {
         guard permissionPollTask == nil else { return }
         permissionPollTask = Task { [weak self] in
             let clock = ContinuousClock()
-            while !Task.isCancelled, let self, self.permissionWindow?.isVisible == true {
+            while !Task.isCancelled {
                 do {
                     try await clock.sleep(for: .milliseconds(800))
                 } catch {
                     return
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, let self else { return }
                 let nextAX = self.statusService.isAccessibilityTrusted(promptIfNeeded: false)
                 if nextAX != self.isAccessibilityTrusted {
-                    self.isAccessibilityTrusted = nextAX
-                    if nextAX {
-                        self.syncHUDInterceptor()
-                        self.refreshEntriesAsync(report: false)
-                        self.permissionWindow?.dismissWindow()
-                        return
-                    }
+                    self.refreshEntriesAsync()
                 }
             }
-            self?.permissionPollTask = nil
         }
     }
 
-    func stopOnboardingPermissionPolling() {
+    func permissionWindowDidClose(_ window: PermissionOnboardingWindow) {
+        guard permissionWindow === window else { return }
         permissionPollTask?.cancel()
         permissionPollTask = nil
+        permissionWindow = nil
     }
 
     // MARK: - FloatBar Tray Engine
 
-    func refreshEntriesAsync(report: Bool = true) {
+    func refreshEntriesAsync() {
+        guard !isTerminating else { return }
         let wasTrusted = isAccessibilityTrusted
         isAccessibilityTrusted = statusService.isAccessibilityTrusted(promptIfNeeded: false)
-        if isAccessibilityTrusted && !wasTrusted {
+        if isAccessibilityTrusted != wasTrusted {
             syncHUDInterceptor()
+            if isAccessibilityTrusted {
+                permissionWindow?.dismissWindow()
+            }
         }
 
         let previous = discoveryTask
@@ -959,6 +972,7 @@ final class NotchIslandController {
             self.discoveryTask = nil
             self.isRefreshing = false
             self.discoveredEntries = entries
+            self.refreshSeparatorBoundaryCache()
             self.reconcile()
         }
     }
@@ -974,7 +988,7 @@ final class NotchIslandController {
 
     func handleEntryPrimaryClick(_ entry: StatusEntry, anchorView: NSView?, anchorRect: NSRect, optionPressed: Bool) {
         let rightClick = optionPressed && !entry.isOccludedByNotch
-        runEntryAction(for: entry, rightClick: rightClick) { [weak self, weak anchorView] in
+        runEntryAction(for: entry) { [weak self, weak anchorView] in
             guard let self else { return nil }
             if rightClick {
                 return await self.statusService.triggerRightClickOnVisibleItem(for: entry)
@@ -989,7 +1003,7 @@ final class NotchIslandController {
             }
             // If this B-class popover item was pushed off-screen by our own separator, temporarily collapse
             // the separator so the item opens its genuine native popover cleanly, then restore automatically.
-            if entry.isOccludedByNotch && !self.isArrangeMode && entry.frame.x < 0 {
+            if entry.isOccludedByNotch && entry.frame.x < 0 {
                 return await self.triggerSeparatorHiddenPopover(for: entry)
             }
             if entry.isOccludedByNotch {
@@ -1003,10 +1017,11 @@ final class NotchIslandController {
 
     private func triggerSeparatorHiddenPopover(for entry: StatusEntry) async -> TriggerOutcome {
         temporarySeparatorRestoreTask?.cancel()
+        temporarySeparatorRestoreTask = nil
         separatorService.setHidingLeftItems(false)
         try? await Task.sleep(for: .milliseconds(160))
         guard !Task.isCancelled else {
-            if !isArrangeMode { separatorService.setHidingLeftItems(true) }
+            separatorService.setHidingLeftItems(true)
             return .entryNotFound
         }
         islandPanel?.setTemporarilyClickThrough(true)
@@ -1023,26 +1038,23 @@ final class NotchIslandController {
             let started = clock.now
             let deadline = started + .seconds(15)
             var sawWindow = false
-            while !Task.isCancelled, let self, !self.isArrangeMode, clock.now < deadline {
+            while clock.now < deadline {
                 do {
                     try await clock.sleep(for: .milliseconds(350))
                 } catch {
                     return
                 }
-                guard !Task.isCancelled, !self.isArrangeMode else { return }
+                guard !Task.isCancelled else { return }
                 let hasPopover = Self.hasOnScreenPopoverWindow(pid: pid)
                 if hasPopover {
                     sawWindow = true
                 } else if sawWindow || clock.now >= started + .milliseconds(1_200) {
-                    self.separatorService.setHidingLeftItems(true)
-                    self.temporarySeparatorRestoreTask = nil
-                    return
+                    break
                 }
             }
-            if let self, !self.isArrangeMode {
-                self.separatorService.setHidingLeftItems(true)
-            }
-            self?.temporarySeparatorRestoreTask = nil
+            guard !Task.isCancelled, let self else { return }
+            self.separatorService.setHidingLeftItems(true)
+            self.temporarySeparatorRestoreTask = nil
         }
     }
 
@@ -1061,7 +1073,7 @@ final class NotchIslandController {
     }
 
     func forwardRightClick(for entry: StatusEntry) {
-        runEntryAction(for: entry, rightClick: true) { [statusService] in
+        runEntryAction(for: entry) { [statusService] in
             await statusService.triggerRightClickOnVisibleItem(for: entry)
         }
     }
@@ -1204,7 +1216,6 @@ final class NotchIslandController {
 
     private func runEntryAction(
         for entry: StatusEntry,
-        rightClick: Bool,
         action: @escaping @MainActor () async -> TriggerOutcome?
     ) {
         statusService.restoreTemporaryReveal()
@@ -1238,37 +1249,43 @@ final class NotchIslandController {
         }
     }
 
-    // MARK: - Low-Overhead Badge Monitor (5s cadence + instant on app activation)
+    // MARK: - Badge Monitor
 
     private func startBadgeMonitor() {
-        badgeMonitorTask?.cancel()
+        guard badgeMonitorTask == nil, !isSystemAsleep, !isTerminating else { return }
         badgeMonitorTask = Task { [weak self] in
             let clock = ContinuousClock()
-            while !Task.isCancelled, let self, !self.isTerminating {
+            while !Task.isCancelled {
                 do {
-                    try await clock.sleep(for: .seconds(5))
+                    try await clock.sleep(for: .seconds(8))
                 } catch {
                     return
                 }
-                guard !Task.isCancelled, !self.isTerminating else { return }
+                guard !Task.isCancelled, let self else { return }
                 self.refreshBadgesAsync()
             }
         }
     }
 
-    func refreshBadgesAsync() {
-        let entries = visibleEntries
-        guard !entries.isEmpty else {
+    private func refreshBadgesAsync() {
+        guard !isSystemAsleep, !isTerminating else { return }
+        badgeRefreshTask?.cancel()
+        let candidates = visibleEntries.filter {
+            !isEntryVisibleOnNativeRightBar($0) && !state.isBadgeMuted($0.id)
+        }
+        guard !candidates.isEmpty else {
+            badgeRefreshTask = nil
             if !entryBadges.isEmpty {
                 entryBadges = [:]
                 syncWindows()
             }
             return
         }
-        badgeRefreshTask?.cancel()
         badgeRefreshTask = Task(priority: .utility) { [weak self, badgeService] in
-            let updated = await badgeService.readBadges(for: entries)
+            guard !Task.isCancelled else { return }
+            let updated = await badgeService.readBadges(for: candidates)
             guard !Task.isCancelled, let self else { return }
+            self.badgeRefreshTask = nil
             guard updated != self.entryBadges else { return }
             self.entryBadges = updated
             self.syncWindows()
@@ -1605,10 +1622,6 @@ private final class SeparatorContextMenuTarget: NSObject {
         let menu = NSMenu()
         guard let controller else { return menu }
         menu.addItem(item("展开灵动岛", #selector(toggleIsland)))
-        let arrangeTitle = controller.isArrangeMode
-            ? "完成整理并收起隐藏图标 (⌥⌘B)"
-            : "整理右栏：临时展开全部图标 (⌥⌘B)"
-        menu.addItem(item(arrangeTitle, #selector(toggleArrange)))
         menu.addItem(.separator())
         menu.addItem(item("系统权限配置窗口…", #selector(openPermissions)))
         menu.addItem(item("偏好设置…", #selector(openSettings)))
@@ -1637,7 +1650,6 @@ private final class SeparatorContextMenuTarget: NSObject {
     }
 
     @objc private func toggleIsland() { controller?.toggleExpanded() }
-    @objc private func toggleArrange() { controller?.toggleArrangeMode() }
     @objc private func openPermissions() { controller?.presentPermissionOnboarding() }
     @objc private func openSettings() { controller?.openSettingsPanel() }
     @objc private func toggleHUD() { controller?.toggleHUDInterception() }

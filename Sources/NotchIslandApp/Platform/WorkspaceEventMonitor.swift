@@ -2,22 +2,25 @@ import AppKit
 
 final class WorkspaceEventMonitor {
     private let workspaceCenter = NSWorkspace.shared.notificationCenter
-    private let distributedCenter = DistributedNotificationCenter.default()
     private let onChange: () -> Void
     private let onActivate: () -> Void
-    private let onSpaceOrAppearanceChange: () -> Void
+    private let onSpaceChange: () -> Void
+    private let onSleepStateChange: (Bool) -> Void
     private var workspaceObservers: [any NSObjectProtocol] = []
-    private var distributedObservers: [any NSObjectProtocol] = []
     private var launchFollowUp: Task<Void, Never>?
+    private var screensAsleep = false
+    private var systemAsleep = false
 
     init(
         onChange: @escaping () -> Void,
-        onActivate: @escaping () -> Void = {},
-        onSpaceOrAppearanceChange: @escaping () -> Void = {}
+        onActivate: @escaping () -> Void,
+        onSpaceChange: @escaping () -> Void,
+        onSleepStateChange: @escaping (Bool) -> Void
     ) {
         self.onChange = onChange
         self.onActivate = onActivate
-        self.onSpaceOrAppearanceChange = onSpaceOrAppearanceChange
+        self.onSpaceChange = onSpaceChange
+        self.onSleepStateChange = onSleepStateChange
     }
 
     func start() {
@@ -37,21 +40,30 @@ final class WorkspaceEventMonitor {
             },
             workspaceCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) {
                 [weak self] _ in
-                MainActor.assumeIsolated { self?.onSpaceOrAppearanceChange() }
+                MainActor.assumeIsolated { self?.onSpaceChange() }
             },
-            workspaceCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) {
-                [weak self] _ in
-                MainActor.assumeIsolated { self?.onSpaceOrAppearanceChange() }
-            },
+            observeSleep(NSWorkspace.screensDidSleepNotification, screens: true, asleep: true),
+            observeSleep(NSWorkspace.screensDidWakeNotification, screens: true, asleep: false),
+            observeSleep(NSWorkspace.willSleepNotification, screens: false, asleep: true),
+            observeSleep(NSWorkspace.didWakeNotification, screens: false, asleep: false),
         ]
+    }
 
-        let appearanceNames: [Notification.Name] = [
-            Notification.Name("AppleInterfaceThemeChangedNotification"),
-            Notification.Name("com.apple.desktop.changed"),
-        ]
-        distributedObservers = appearanceNames.map { name in
-            distributedCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.onSpaceOrAppearanceChange() }
+    private func observeSleep(_ name: Notification.Name, screens: Bool, asleep: Bool) -> any NSObjectProtocol {
+        workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let wasAsleep = self.screensAsleep || self.systemAsleep
+                if screens {
+                    self.screensAsleep = asleep
+                } else {
+                    self.systemAsleep = asleep
+                }
+                // A system wake can arrive while the displays are still asleep.
+                let isAsleep = self.screensAsleep || self.systemAsleep
+                if wasAsleep != isAsleep {
+                    self.onSleepStateChange(isAsleep)
+                }
             }
         }
     }
@@ -61,8 +73,8 @@ final class WorkspaceEventMonitor {
         launchFollowUp = nil
         workspaceObservers.forEach { workspaceCenter.removeObserver($0) }
         workspaceObservers.removeAll()
-        distributedObservers.forEach { distributedCenter.removeObserver($0) }
-        distributedObservers.removeAll()
+        screensAsleep = false
+        systemAsleep = false
     }
 
     private func applicationLaunched() {

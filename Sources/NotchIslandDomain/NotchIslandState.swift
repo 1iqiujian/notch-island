@@ -3,7 +3,7 @@ import Foundation
 /// Persisted user state for Notch Island covering Stable Order, Hidden List,
 /// Pinned Right-Bar Items, Live Strip overrides, and behavioral toggles.
 public struct NotchIslandState: Codable, Equatable, Sendable {
-    public static let maxPinnedRightBarItems = 2
+    public static let maxPinnedRightBarItems = 4
 
     public var orderedIDs: [StatusEntryID]
     public var hiddenIDs: Set<StatusEntryID>

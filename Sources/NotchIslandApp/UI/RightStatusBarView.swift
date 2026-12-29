@@ -41,7 +41,7 @@ struct RightStatusBarView: View {
             HStack(spacing: 3) {
                 Spacer(minLength: 6)
 
-                // Up to 2 user-pinned third-party FloatBar entries (Live Strip or compact icon).
+                // Up to 4 user-pinned third-party FloatBar entries (auto-trimmed Live Strip or compact icon).
                 if !controller.pinnedRightBarEntries.isEmpty {
                     HStack(spacing: 4) {
                         ForEach(controller.pinnedRightBarEntries) { entry in
@@ -124,7 +124,9 @@ struct RightStatusBarView: View {
                 }
             }
             .padding(.leading, 10)
-            .padding(.trailing, 12)
+            // Shift the right cluster cleanly left by 28pt so macOS 26's system purple Screen Recording dot
+            // has dedicated space at the far-right corner and never overlaps the clock minutes.
+            .padding(.trailing, 28)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -214,12 +216,15 @@ private struct PinnedRightBarItemView: View {
         AnchoredStatusEntryButton(entry: entry, controller: controller) {
             Group {
                 if let liveImage {
+                    let renderHeight: CGFloat = 25
+                    let aspect = liveImage.size.height > 0 ? (liveImage.size.width / liveImage.size.height) : 4
+                    let renderWidth = min(max(24, (renderHeight * aspect).rounded()), 210)
                     Image(nsImage: liveImage)
                         .resizable()
                         .interpolation(.high)
                         .scaledToFit()
-                        .frame(maxWidth: min(liveImage.size.width, 190), maxHeight: 22)
-                        .padding(.horizontal, 4)
+                        .frame(width: renderWidth, height: renderHeight)
+                        .padding(.horizontal, 3)
                 } else {
                     ZStack(alignment: .topTrailing) {
                         Image(nsImage: controller.icon(for: entry))
@@ -279,7 +284,8 @@ private final class RightBarMenuView: NSView {
         let menu = NSMenu()
         menu.addItem(item("展开灵动岛", #selector(toggleIsland)))
         menu.addItem(item("刷新壁纸背景匹配", #selector(refreshBackdrop)))
-        menu.addItem(item("偏好设置与权限引导…", #selector(openSettings)))
+        menu.addItem(item("系统权限配置窗口…", #selector(openPermissions)))
+        menu.addItem(item("偏好设置…", #selector(openSettings)))
         menu.addItem(.separator())
 
         let backdrop = item("纯黑顶部隐藏刘海模式", #selector(toggleBackdrop))
@@ -312,6 +318,7 @@ private final class RightBarMenuView: NSView {
 
     @objc private func toggleIsland() { controller?.toggleExpanded() }
     @objc private func refreshBackdrop() { controller?.refreshBackdropAsync() }
+    @objc private func openPermissions() { controller?.presentPermissionOnboarding() }
     @objc private func openSettings() { controller?.openSettingsPanel() }
     @objc private func toggleBackdrop() { controller?.toggleLeftBezelBackdrop() }
     @objc private func toggleHUD() { controller?.toggleHUDInterception() }

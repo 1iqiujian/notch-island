@@ -3,41 +3,64 @@ import NotchIslandDomain
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Compact status-bar-style icon tray inside Notch Island:
-/// pure status icons only (no Launchpad app titles, no heavy cards), tight horizontal strip layout,
-/// subtle hover feedback, in-place Mirrored Menus, and right-click pinning to the Rewritten Status Bar.
+/// Unified status-bar-style tray inside Notch Island:
+/// ordinary icons, badge icons, and auto-trimmed Live Strips (such as Stats) all share the exact
+/// same 36pt-tall status slot inside one wrapping horizontal flow—pure status items, zero App Center chrome.
 struct TrayTabView: View {
-    private static let columns = 10
-    private static let cellSize: CGFloat = 36
-    private static let spacing: CGFloat = 6
+    static let slotHeight: CGFloat = 36
+    static let horizontalSpacing: CGFloat = 6
+    static let verticalSpacing: CGFloat = 6
 
     let controller: NotchIslandController
 
     var body: some View {
-        if controller.showsPermissionOrSettingsView {
-            settingsAndPermissionsView
+        if controller.isSettingsExpanded {
+            preferencesView
+        } else if !controller.isAccessibilityTrusted {
+            missingAccessibilityHintView
+        } else if controller.visibleEntries.isEmpty {
+            emptyStateView
         } else {
-            VStack(spacing: 6) {
-                if controller.showsScreenCaptureBanner {
-                    screenCaptureBanner
-                        .padding(.horizontal, 20)
-                }
-
-                if controller.visibleEntries.isEmpty {
-                    emptyStateView
-                } else {
-                    if !controller.drawerLiveStripEntries.isEmpty {
-                        liveStripSection
-                            .padding(.horizontal, 20)
-                    }
-                    if !controller.drawerGridEntries.isEmpty {
-                        statusIconStripSection
-                            .padding(.horizontal, 20)
+            ScrollView {
+                StatusItemFlowLayout(
+                    horizontalSpacing: Self.horizontalSpacing,
+                    verticalSpacing: Self.verticalSpacing
+                ) {
+                    ForEach(controller.visibleEntries) { entry in
+                        UnifiedStatusSlotCell(entry: entry, controller: controller)
                     }
                 }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 4)
+                .onDrop(of: [.plainText], delegate: IslandGridContainerDropDelegate(controller: controller))
             }
+            .defaultScrollAnchor(.top)
+            .scrollBounceBehavior(.basedOnSize)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
+    }
+
+    private var missingAccessibilityHintView: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "hand.raised.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(.orange)
+            Text("需要授予「辅助功能」权限以显示状态栏图标")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.84))
+            Spacer(minLength: 0)
+            Button("打开权限弹窗") {
+                controller.presentPermissionOnboarding()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4.5)
+            .background(Color.accentColor.opacity(0.5), in: .capsule)
+        }
+        .padding(.horizontal, 22)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var emptyStateView: some View {
@@ -55,116 +78,11 @@ struct TrayTabView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var liveStripSection: some View {
-        let entries = controller.drawerLiveStripEntries
-        let rows = min(2, entries.count)
-        let height = CGFloat(rows) * 28 + CGFloat(max(0, rows - 1)) * 5 + 2
-        return ScrollView {
-            VStack(spacing: 5) {
-                ForEach(entries) { entry in
-                    IslandLiveStripRow(entry: entry, controller: controller)
-                        .frame(height: 28)
-                }
-            }
-            .padding(.vertical, 1)
-        }
-        .scrollBounceBehavior(.basedOnSize)
-        .frame(height: height)
-    }
-
-    private var statusIconStripSection: some View {
-        ScrollView {
-            LazyVGrid(
-                columns: Array(repeating: GridItem(.fixed(Self.cellSize), spacing: Self.spacing), count: Self.columns),
-                spacing: Self.spacing
-            ) {
-                ForEach(controller.drawerGridEntries) { entry in
-                    StatusIconCell(entry: entry, controller: controller)
-                        .frame(width: Self.cellSize, height: Self.cellSize)
-                }
-            }
-            .padding(.vertical, 3)
-            .onDrop(of: [.plainText], delegate: IslandGridContainerDropDelegate(controller: controller))
-        }
-        .defaultScrollAnchor(.top)
-        .scrollBounceBehavior(.basedOnSize)
-    }
-
-    private var screenCaptureBanner: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "record.circle")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(.orange)
-            Text("授予屏幕录制可显示实时监控条与像素级壁纸背景")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.86))
-                .lineLimit(1)
-            Spacer(minLength: 0)
-            Button("去授权") { controller.requestScreenCapturePermission() }
-                .buttonStyle(.plain)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color.orange.opacity(0.32), in: .capsule)
-            Button("重启") { controller.relaunchApp() }
-                .buttonStyle(.plain)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.75))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Color.white.opacity(0.10), in: .capsule)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color.orange.opacity(0.11), in: .rect(cornerRadius: 10))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(Color.orange.opacity(0.26), lineWidth: 0.6)
-                .allowsHitTesting(false)
-        }
-    }
-
-    private var settingsAndPermissionsView: some View {
-        ScrollView {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 7) {
-                    Text("系统权限")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.58))
-
-                    permissionRow(
-                        title: "辅助功能",
-                        detail: "必需 · 状态栏图标与 HUD 接管",
-                        granted: controller.isAccessibilityTrusted,
-                        action: { controller.openAccessibilitySettings() }
-                    )
-                    permissionRow(
-                        title: "屏幕录制",
-                        detail: "推荐 · 实时监控条与像素级壁纸融合",
-                        granted: controller.hasScreenCapturePermission,
-                        action: { controller.requestScreenCapturePermission() }
-                    )
-
-                    DraggableAppChip(
-                        subtitle: "按住拖进系统设置列表松手添加",
-                        compact: false,
-                        onRevealInFinder: { controller.revealAppInFinder() }
-                    )
-                    .frame(height: 38)
-
-                    HStack(spacing: 6) {
-                        actionPill("重新检测") { controller.refreshEntriesAsync(report: true) }
-                        actionPill("重启生效") { controller.relaunchApp() }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                VStack(alignment: .leading, spacing: 6.5) {
-                    Text("偏好设置")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.58))
-
+    /// Clean preferences-only panel (permissions live in the dedicated standalone onboarding window).
+    private var preferencesView: some View {
+        VStack(spacing: 7) {
+            HStack(spacing: 10) {
+                VStack(spacing: 6.5) {
                     settingToggleRow(
                         title: "纯黑顶部隐藏刘海模式",
                         isOn: controller.state.showsLeftBezelBackdrop
@@ -174,7 +92,9 @@ struct TrayTabView: View {
                         title: "音量/亮度 HUD 接管",
                         isOn: controller.state.isHUDInterceptionEnabled
                     ) { controller.toggleHUDInterception() }
+                }
 
+                VStack(spacing: 6.5) {
                     settingToggleRow(
                         title: "自动收录最新系统截图",
                         isOn: controller.state.autoCaptureScreenshots
@@ -184,60 +104,27 @@ struct TrayTabView: View {
                         title: "登录时启动",
                         isOn: controller.isLaunchAtLoginEnabled
                     ) { controller.toggleLaunchAtLogin() }
-
-                    HStack(spacing: 6) {
-                        actionPill("刷新背景") { controller.refreshBackdropAsync() }
-                        if !controller.state.hiddenIDs.isEmpty {
-                            actionPill("恢复 \(controller.state.hiddenIDs.count) 隐藏") {
-                                controller.unhideAllEntries()
-                            }
-                        }
-                        actionPill(controller.isOverlayBypassed ? "恢复右栏" : "隐身 ⌥⌘B") {
-                            controller.toggleOverlayBypass()
-                        }
-                    }
-                    .padding(.top, 2)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 4)
-        }
-        .scrollBounceBehavior(.basedOnSize)
-    }
 
-    private func permissionRow(title: String, detail: String, granted: Bool, action: @escaping () -> Void) -> some View {
-        HStack(spacing: 7) {
-            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                .font(.system(size: 12.5))
-                .foregroundStyle(granted ? Color(red: 0.25, green: 0.88, blue: 0.48) : .orange)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.92))
-                Text(detail)
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.white.opacity(0.48))
-                    .lineLimit(1)
+            HStack(spacing: 6) {
+                actionPill("权限配置弹窗…") { controller.presentPermissionOnboarding() }
+                actionPill("刷新壁纸背景") { controller.refreshBackdropAsync() }
+                if !controller.state.hiddenIDs.isEmpty {
+                    actionPill("恢复 \(controller.state.hiddenIDs.count) 个隐藏图标") {
+                        controller.unhideAllEntries()
+                    }
+                }
+                Spacer(minLength: 0)
+                actionPill(controller.isOverlayBypassed ? "恢复右栏" : "临时隐身 ⌥⌘B") {
+                    controller.toggleOverlayBypass()
+                }
             }
-            Spacer(minLength: 0)
-            if granted {
-                Text("已授权")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.25, green: 0.88, blue: 0.48))
-            } else {
-                Button("设置", action: action)
-                    .buttonStyle(.plain)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 7.5)
-                    .padding(.vertical, 3)
-                    .background(Color.accentColor.opacity(0.42), in: .capsule)
-            }
+            .padding(.top, 2)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5.5)
-        .background(Color.white.opacity(0.06), in: .rect(cornerRadius: 9))
+        .padding(.horizontal, 22)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     private func settingToggleRow(title: String, isOn: Bool, action: @escaping () -> Void) -> some View {
@@ -246,7 +133,8 @@ struct TrayTabView: View {
                 Text(title)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.white.opacity(0.88))
-                Spacer(minLength: 0)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
                 Capsule()
                     .fill(isOn ? Color.accentColor : Color.white.opacity(0.18))
                     .frame(width: 26, height: 15)
@@ -258,9 +146,9 @@ struct TrayTabView: View {
                     }
                     .animation(.spring(response: 0.22, dampingFraction: 0.85), value: isOn)
             }
-            .padding(.horizontal, 8.5)
-            .padding(.vertical, 5.5)
-            .background(Color.white.opacity(0.06), in: .rect(cornerRadius: 8.5))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(Color.white.opacity(0.06), in: .rect(cornerRadius: 9))
         }
         .buttonStyle(.plain)
     }
@@ -276,26 +164,91 @@ struct TrayTabView: View {
     }
 }
 
-// MARK: - Minimal Icon-Only Status Bar Cell
+// MARK: - Unified Wrapping Flow Layout (Icons, Capsules, Live Strips as One Status Row Family)
 
-private struct StatusIconCell: View {
+struct StatusItemFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? 428
+        var cursorX: CGFloat = 0
+        var cursorY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if cursorX > 0 && cursorX + size.width > maxWidth {
+                cursorX = 0
+                cursorY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            cursorX += size.width
+            usedWidth = max(usedWidth, cursorX)
+            cursorX += horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: maxWidth, height: cursorY + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var cursorX = bounds.minX
+        var cursorY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if cursorX > bounds.minX && cursorX + size.width > bounds.maxX + 0.5 {
+                cursorX = bounds.minX
+                cursorY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: cursorX, y: cursorY + (max(rowHeight, size.height) - size.height) * 0.5),
+                proposal: ProposedViewSize(size)
+            )
+            cursorX += size.width + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+// MARK: - Unified Status Slot Cell (Icon, Badge Capsule, or Tight Live Strip)
+
+private struct UnifiedStatusSlotCell: View {
     let entry: StatusEntry
     let controller: NotchIslandController
     @State private var isHovered = false
 
     var body: some View {
+        let isLive = controller.state.isLiveStrip(entry)
+        let liveImage = isLive ? controller.liveStripImages[entry.id] : nil
         let badge = controller.notificationBadge(for: entry)
         let isPinnedRight = controller.state.isPinnedToRightBar(entry.id)
 
         AnchoredStatusEntryButton(entry: entry, controller: controller) {
             ZStack {
-                Image(nsImage: controller.icon(for: entry))
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 24, height: 24)
-                    .scaleEffect(isHovered ? 1.09 : 1.0)
-                    .animation(.spring(response: 0.22, dampingFraction: 0.65), value: isHovered)
+                if let liveImage {
+                    let renderHeight: CGFloat = 26
+                    let aspect = liveImage.size.height > 0 ? (liveImage.size.width / liveImage.size.height) : 4
+                    let renderWidth = min(max(36, (renderHeight * aspect).rounded()), 240)
+                    Image(nsImage: liveImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(width: renderWidth, height: renderHeight)
+                        .padding(.horizontal, 8)
+                } else {
+                    Image(nsImage: controller.icon(for: entry))
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 24, height: 24)
+                        .scaleEffect(isHovered ? 1.09 : 1.0)
+                        .animation(.spring(response: 0.22, dampingFraction: 0.65), value: isHovered)
+                        .frame(width: TrayTabView.slotHeight)
+                }
 
                 if let text = badge.displayText {
                     Text(text.isEmpty ? " " : text)
@@ -318,8 +271,8 @@ private struct StatusIconCell: View {
                         .padding(.bottom, 1.5)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(isHovered ? Color.white.opacity(0.14) : Color.clear, in: .rect(cornerRadius: 9))
+            .frame(height: TrayTabView.slotHeight)
+            .background(slotBackground(isLive: liveImage != nil), in: .rect(cornerRadius: 9))
             .contentShape(.rect(cornerRadius: 9))
         }
         .onHover { isHovered = $0 }
@@ -329,45 +282,10 @@ private struct StatusIconCell: View {
         }
         .onDrop(of: [.plainText], delegate: IslandGridReorderDropDelegate(destination: entry.id, controller: controller))
     }
-}
 
-private struct IslandLiveStripRow: View {
-    let entry: StatusEntry
-    let controller: NotchIslandController
-    @State private var isHovered = false
-
-    var body: some View {
-        let image = controller.liveStripImages[entry.id]
-        AnchoredStatusEntryButton(entry: entry, controller: controller) {
-            HStack(spacing: 8) {
-                if let image {
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFit()
-                        .frame(maxWidth: min(image.size.width, NotchWindowLayout.expandedWidth - 88), maxHeight: 22)
-                } else {
-                    Image(nsImage: controller.icon(for: entry))
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: 16, height: 16)
-                    Text(entry.appName)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.84))
-                }
-                Spacer(minLength: 0)
-                if controller.state.isPinnedToRightBar(entry.id) {
-                    Circle()
-                        .fill(Color.accentColor)
-                        .frame(width: 5, height: 5)
-                }
-            }
-            .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(isHovered ? Color.white.opacity(0.11) : Color.white.opacity(0.05), in: .rect(cornerRadius: 8))
-            .contentShape(.rect(cornerRadius: 8))
-        }
-        .onHover { isHovered = $0 }
+    private func slotBackground(isLive: Bool) -> Color {
+        if isHovered { return Color.white.opacity(0.14) }
+        return isLive ? Color.white.opacity(0.065) : Color.clear
     }
 }
 
@@ -512,7 +430,10 @@ private final class StatusEntryMenuTarget: NSView {
         guard let controller else { return nil }
         let menu = NSMenu()
         let isPinned = controller.state.isPinnedToRightBar(entry.id)
-        menu.addItem(command(isPinned ? "取消钉选到右栏" : "钉选到右栏（最多 2 项）", #selector(togglePinnedRightBar)))
+        menu.addItem(command(
+            isPinned ? "取消钉选到右栏" : "钉选到右栏（最多 \(NotchIslandState.maxPinnedRightBarItems) 项）",
+            #selector(togglePinnedRightBar)
+        ))
         menu.addItem(command(controller.state.isLiveStrip(entry) ? "恢复普通图标" : "设为实时状态条", #selector(toggleLiveStrip)))
         let isMuted = controller.state.isBadgeMuted(entry.id)
         menu.addItem(command(isMuted ? "恢复此应用红点通知" : "忽略此应用红点通知", #selector(toggleBadgeMuted)))

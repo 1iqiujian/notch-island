@@ -122,7 +122,7 @@ struct NotchDrawerContentView: View {
 
                 headerIconButton(
                     "gearshape",
-                    help: "偏好设置与权限引导",
+                    help: "偏好设置",
                     active: controller.isSettingsExpanded
                 ) { controller.toggleSettingsView() }
 

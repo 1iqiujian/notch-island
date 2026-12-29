@@ -472,13 +472,17 @@ final class LiquidNotchCanvasView: NSView {
 
             let contentOpacity = MotionCurves.smoothstep(edge0: 0.20, edge1: 0.76, x: expandProgress)
             drawerHost.alphaValue = CGFloat(contentOpacity)
-            let slideY = CGFloat((1.0 - expandProgress) * -10.0)
-            let scale = CGFloat(0.96 + 0.04 * expandProgress)
-            var transform = CATransform3DIdentity
-            transform = CATransform3DTranslate(transform, expandedWidth * 0.5, 0, 0)
-            transform = CATransform3DScale(transform, scale, scale, 1)
-            transform = CATransform3DTranslate(transform, -expandedWidth * 0.5, slideY, 0)
-            drawerHost.layer?.transform = transform
+            if expandProgress >= 0.998 {
+                drawerHost.layer?.transform = CATransform3DIdentity
+            } else {
+                let slideY = CGFloat((1.0 - expandProgress) * -10.0)
+                let scale = CGFloat(0.96 + 0.04 * expandProgress)
+                var transform = CATransform3DIdentity
+                transform = CATransform3DTranslate(transform, expandedWidth * 0.5, 0, 0)
+                transform = CATransform3DScale(transform, scale, scale, 1)
+                transform = CATransform3DTranslate(transform, -expandedWidth * 0.5, slideY, 0)
+                drawerHost.layer?.transform = transform
+            }
         } else {
             drawerHost.isHidden = true
         }
@@ -573,7 +577,8 @@ final class LiquidNotchCanvasView: NSView {
         guard liveNotchHitRect.contains(local) else { return nil }
         if isExpanded {
             if local.y > baseBarHeight {
-                return drawerHost.hitTest(convert(local, to: drawerHost)) ?? self
+                // NSView.hitTest(_:) expects a point in the receiver's SUPERVIEW coordinates (which IS `self` = `local`).
+                return drawerHost.hitTest(local) ?? self
             }
             return self
         }

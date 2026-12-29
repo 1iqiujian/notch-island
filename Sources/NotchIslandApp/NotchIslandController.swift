@@ -106,10 +106,7 @@ final class NotchIslandController {
     }
 
     var preferredDrawerWidth: CGFloat {
-        if (islandState.activeTab ?? .tray) == .tray && showsPermissionOrSettingsView {
-            return NotchWindowLayout.settingsExpandedWidth
-        }
-        return NotchWindowLayout.expandedWidth
+        NotchWindowLayout.expandedWidth
     }
 
     var preferredDrawerHeight: CGFloat {
@@ -120,17 +117,18 @@ final class NotchIslandController {
         let bodyHeight: CGFloat
         switch islandState.activeTab ?? .tray {
         case .tray:
-            if showsPermissionOrSettingsView {
-                bodyHeight = 236
+            if isSettingsExpanded {
+                bodyHeight = 114
+            } else if !isAccessibilityTrusted {
+                bodyHeight = 52
+            } else if visibleEntries.isEmpty {
+                bodyHeight = 48
             } else {
-                let banner: CGFloat = showsScreenCaptureBanner ? 42 : 0
-                let stripRows = min(2, drawerLiveStripEntries.count)
-                let stripH: CGFloat = stripRows > 0 ? CGFloat(stripRows) * 28 + CGFloat(stripRows - 1) * 5 + 8 : 0
-                let gridCount = drawerGridEntries.count
-                let gridRows = gridCount > 0 ? min(3, (gridCount + 9) / 10) : 0
-                let gridH: CGFloat = gridRows > 0 ? CGFloat(gridRows) * 36 + CGFloat(gridRows - 1) * 6 + 10 : 0
-                let entriesH = (stripH + gridH) > 0 ? (stripH + gridH) : 48
-                bodyHeight = banner + entriesH
+                let rows = estimatedUnifiedTrayRows()
+                let visibleRows = min(4, max(1, rows))
+                bodyHeight = CGFloat(visibleRows) * TrayTabView.slotHeight
+                    + CGFloat(visibleRows - 1) * TrayTabView.verticalSpacing
+                    + 10
             }
         case .shelf:
             if shelfItems.isEmpty {
@@ -144,6 +142,30 @@ final class NotchIslandController {
         }
 
         return topClearance + headerHeight + bodyHeight + footerHeight + 12
+    }
+
+    private func estimatedUnifiedTrayRows() -> Int {
+        let maxRowWidth = preferredDrawerWidth - 40
+        let spacing = TrayTabView.horizontalSpacing
+        var cursorX: CGFloat = 0
+        var rows = 1
+        for entry in visibleEntries {
+            let itemWidth: CGFloat
+            if state.isLiveStrip(entry), let liveImage = liveStripImages[entry.id] {
+                let renderHeight: CGFloat = 26
+                let aspect = liveImage.size.height > 0 ? (liveImage.size.width / liveImage.size.height) : 4
+                itemWidth = min(max(36, (renderHeight * aspect).rounded()), 240) + 16
+            } else {
+                itemWidth = TrayTabView.slotHeight
+            }
+            if cursorX > 0 && cursorX + itemWidth > maxRowWidth {
+                rows += 1
+                cursorX = itemWidth + spacing
+            } else {
+                cursorX += itemWidth + spacing
+            }
+        }
+        return rows
     }
 
     // MARK: - Dependencies & Private Tasks
@@ -175,6 +197,7 @@ final class NotchIslandController {
     @ObservationIgnored private weak var islandPanel: NotchIslandPanel?
     @ObservationIgnored private weak var rightBarPanel: RightStatusBarPanel?
     @ObservationIgnored private weak var leftBackdropPanel: LeftBackdropPanel?
+    @ObservationIgnored private weak var permissionWindow: PermissionOnboardingWindow?
 
     @ObservationIgnored private var discoveredEntries: [StatusEntry] = []
     @ObservationIgnored private var discoveryTask: Task<Void, Never>?
@@ -268,11 +291,13 @@ final class NotchIslandController {
     func connect(
         islandPanel: NotchIslandPanel,
         rightBarPanel: RightStatusBarPanel,
-        leftBackdropPanel: LeftBackdropPanel
+        leftBackdropPanel: LeftBackdropPanel,
+        permissionWindow: PermissionOnboardingWindow
     ) {
         self.islandPanel = islandPanel
         self.rightBarPanel = rightBarPanel
         self.leftBackdropPanel = leftBackdropPanel
+        self.permissionWindow = permissionWindow
         syncWindows()
     }
 
@@ -287,8 +312,8 @@ final class NotchIslandController {
         startBadgeMonitor()
         refreshActiveDisplayAndFullscreen(forceSync: true)
         syncHUDInterceptor()
-        if !isAccessibilityTrusted {
-            expand(to: .tray)
+        if !isAccessibilityTrusted || !hasScreenCapturePermission {
+            presentPermissionOnboarding()
         }
     }
 
@@ -548,7 +573,6 @@ final class NotchIslandController {
     private func handleGlobalMouseDown(at appKitPoint: NSPoint) {
         guard islandState.isExpanded,
               !state.isDrawerPinned,
-              !showsPermissionOrSettingsView,
               mirroredMenu == nil,
               entryActionTask == nil,
               !isGridDragging,
@@ -715,25 +739,40 @@ final class NotchIslandController {
         }
     }
 
-    private func updatePermissionPolling() {
-        let needsPoll = islandState.isExpanded && !isAccessibilityTrusted
-        guard needsPoll else {
-            stopPermissionPolling()
-            return
-        }
+    func presentPermissionOnboarding() {
+        checkScreenCapturePermission()
+        isAccessibilityTrusted = statusService.isAccessibilityTrusted(promptIfNeeded: false)
+        permissionWindow?.presentCenteredOrDocked()
+    }
+
+    func startOnboardingPermissionPolling() {
         guard permissionPollTask == nil else { return }
         permissionPollTask = Task { [weak self] in
             let clock = ContinuousClock()
-            while !Task.isCancelled, let self, self.islandState.isExpanded, !self.isAccessibilityTrusted {
+            while !Task.isCancelled, let self, self.permissionWindow?.isVisible == true {
                 do {
-                    try await clock.sleep(for: .seconds(1))
+                    try await clock.sleep(for: .milliseconds(800))
                 } catch {
                     return
                 }
-                guard !Task.isCancelled, self.islandState.isExpanded else { return }
-                if self.statusService.isAccessibilityTrusted(promptIfNeeded: false) {
-                    self.permissionPollTask = nil
-                    self.refreshEntriesAsync(report: true)
+                guard !Task.isCancelled else { return }
+                let nextAX = self.statusService.isAccessibilityTrusted(promptIfNeeded: false)
+                let nextSC = self.captureService.hasScreenCapturePermission()
+                let changed = (nextAX != self.isAccessibilityTrusted) || (nextSC != self.hasScreenCapturePermission)
+                if changed {
+                    self.isAccessibilityTrusted = nextAX
+                    self.hasScreenCapturePermission = nextSC
+                    if nextAX {
+                        self.syncHUDInterceptor()
+                        self.refreshEntriesAsync(report: false)
+                    }
+                    if nextSC {
+                        self.refreshBackdropAsync()
+                        self.updateLiveCapture(retryMissing: true)
+                    }
+                }
+                if self.isAccessibilityTrusted && self.hasScreenCapturePermission {
+                    self.permissionWindow?.dismissWindow()
                     return
                 }
             }
@@ -741,9 +780,21 @@ final class NotchIslandController {
         }
     }
 
-    private func stopPermissionPolling() {
+    func stopOnboardingPermissionPolling() {
         permissionPollTask?.cancel()
         permissionPollTask = nil
+    }
+
+    private func updatePermissionPolling() {
+        if permissionWindow?.isVisible == true {
+            startOnboardingPermissionPolling()
+        } else {
+            stopPermissionPolling()
+        }
+    }
+
+    private func stopPermissionPolling() {
+        stopOnboardingPermissionPolling()
     }
 
     // MARK: - FloatBar Tray Engine
@@ -1009,7 +1060,13 @@ final class NotchIslandController {
                 isDarkSurface: isDarkSurface,
                 fastCadence: request.fastCadence
             ) { [weak self] id, image in
-                self?.liveStripImages[id] = image
+                guard let self else { return }
+                let prevSize = self.liveStripImages[id]?.size
+                self.liveStripImages[id] = image
+                // Re-sync drawer height once the auto-trimmed live strip width arrives.
+                if self.islandState == .expanded(.tray) && prevSize != image.size {
+                    self.syncWindows()
+                }
             }
         }
     }

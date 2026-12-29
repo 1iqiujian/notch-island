@@ -14,8 +14,10 @@ final class FileShelfService: FileShelfManaging {
         .appendingPathComponent("NotchIslandShelfCache", isDirectory: true)
     private var sharePicker: NSSharingServicePicker?
     private var screenshotWatcher: (any DispatchSourceFileSystemObject)?
+    private var screenshotSetupTask: Task<Void, Never>?
     private var screenshotScan: Task<Void, Never>?
     private var seenScreenshotPaths: Set<String> = []
+    private var screenshotGeneration = 0
 
     func cacheEphemeralImage(_ image: NSImage, suggestedName: String) -> URL? {
         guard let tiff = image.tiffRepresentation,
@@ -80,33 +82,43 @@ final class FileShelfService: FileShelfManaging {
             stopWatchingScreenshots()
             return
         }
-        guard screenshotWatcher == nil else { return }
+        guard screenshotWatcher == nil, screenshotSetupTask == nil else { return }
         let directory = screenshotDirectory()
-        guard let existing = try? files.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
-        ) else { return }
         let started = Date.now
-        let descriptor = open(directory.path, O_EVTONLY | O_CLOEXEC)
-        guard descriptor >= 0 else { return }
-        seenScreenshotPaths = Set(existing.map { $0.standardizedFileURL.path })
+        screenshotGeneration += 1
+        let expectedGen = screenshotGeneration
 
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: descriptor, eventMask: [.write, .delete, .rename], queue: .main
-        )
-        source.setCancelHandler { close(descriptor) }
-        source.setEventHandler { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, let watcher = self.screenshotWatcher else { return }
-                if watcher.data.contains(.delete) || watcher.data.contains(.rename) {
-                    self.stopWatchingScreenshots()
-                    return
-                }
-                self.scheduleScreenshotScan(in: directory, since: started)
+        // Perform initial Desktop directory listing & open() off the main thread so a macOS TCC
+        // Desktop-folder confirmation dialog can never freeze app startup or window presentation.
+        screenshotSetupTask = Task(priority: .utility) { [weak self] in
+            let setup = await ScreenshotDirectoryOpener.openDirectory(directory)
+            guard !Task.isCancelled, let self, self.screenshotGeneration == expectedGen else {
+                if let fd = setup?.descriptor, fd >= 0 { close(fd) }
+                return
             }
+            self.screenshotSetupTask = nil
+            guard let setup else { return }
+            self.seenScreenshotPaths = setup.existingPaths
+
+            let descriptor = setup.descriptor
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: descriptor, eventMask: [.write, .delete, .rename], queue: .main
+            )
+            source.setCancelHandler { close(descriptor) }
+            source.setEventHandler { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, let watcher = self.screenshotWatcher else { return }
+                    if watcher.data.contains(.delete) || watcher.data.contains(.rename) {
+                        self.stopWatchingScreenshots()
+                        return
+                    }
+                    self.scheduleScreenshotScan(in: directory, since: started)
+                }
+            }
+            self.screenshotWatcher = source
+            source.resume()
+            self.scheduleScreenshotScan(in: directory, since: started)
         }
-        screenshotWatcher = source
-        source.resume()
-        scheduleScreenshotScan(in: directory, since: started)
     }
 
     private func screenshotDirectory() -> URL {
@@ -179,10 +191,35 @@ final class FileShelfService: FileShelfManaging {
     }
 
     private func stopWatchingScreenshots() {
+        screenshotGeneration += 1
+        screenshotSetupTask?.cancel()
+        screenshotSetupTask = nil
         screenshotScan?.cancel()
         screenshotScan = nil
         screenshotWatcher?.cancel()
         screenshotWatcher = nil
         seenScreenshotPaths.removeAll()
+    }
+}
+
+private nonisolated enum ScreenshotDirectoryOpener {
+    struct OpenedDirectory: Sendable {
+        let descriptor: Int32
+        let existingPaths: Set<String>
+    }
+
+    @concurrent
+    static func openDirectory(_ directory: URL) async -> OpenedDirectory? {
+        guard !Task.isCancelled else { return nil }
+        guard let existing = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        ) else { return nil }
+        guard !Task.isCancelled else { return nil }
+        let descriptor = open(directory.path, O_EVTONLY | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        return OpenedDirectory(
+            descriptor: descriptor,
+            existingPaths: Set(existing.map { $0.standardizedFileURL.path })
+        )
     }
 }

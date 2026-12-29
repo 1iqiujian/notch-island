@@ -60,7 +60,7 @@ final class LiveStripCaptureService: LiveStripCapturing {
     }
 
     func requestScreenCapturePermission() {
-        if let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenRecording") {
+        if let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(settings)
         }
     }
@@ -162,6 +162,7 @@ final class LiveStripCaptureService: LiveStripCapturing {
                 let prevDark = target.lastIsDark
                 let result = await LiveStripProcessor.process(
                     rawImage: raw,
+                    scaleFactor: target.scaleFactor,
                     isDarkSurface: dark,
                     previousHash: prevHash,
                     previousIsDark: prevDark
@@ -170,7 +171,7 @@ final class LiveStripCaptureService: LiveStripCapturing {
                 guard let result else { continue } // Unchanged pixels: skip UI redraw completely!
                 target.lastHash = result.hash
                 target.lastIsDark = dark
-                onFrame?(entry.id, NSImage(cgImage: result.image, size: target.logicalSize))
+                onFrame?(entry.id, NSImage(cgImage: result.image, size: result.logicalSize))
             } catch {
                 guard !Task.isCancelled, requestRevision == revision else { return }
                 target.consecutiveFailures += 1
@@ -242,6 +243,7 @@ final class LiveStripCaptureService: LiveStripCapturing {
 private nonisolated enum LiveStripProcessor {
     struct ProcessedFrame: Sendable {
         let image: CGImage
+        let logicalSize: CGSize
         let hash: UInt64
     }
 
@@ -253,6 +255,7 @@ private nonisolated enum LiveStripProcessor {
     @concurrent
     static func process(
         rawImage: CGImage,
+        scaleFactor: CGFloat,
         isDarkSurface: Bool,
         previousHash: UInt64,
         previousIsDark: Bool?
@@ -293,20 +296,61 @@ private nonisolated enum LiveStripProcessor {
             invertNeutrals(ptr, width: width, height: height, rowBytes: rowBytes)
         }
 
+        let trimBounds = horizontalInkBounds(ptr, width: width, height: height, rowBytes: rowBytes)
+
         guard let provider = CGDataProvider(dataInfo: nil, data: pixels, size: byteCount, releaseData: {
             _, bytes, _ in UnsafeMutableRawPointer(mutating: bytes).deallocate()
         }) else {
             pixels.deallocate()
             return nil
         }
-        guard let output = CGImage(
+        guard let fullOutput = CGImage(
             width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: rowBytes,
             space: colorSpace, bitmapInfo: bitmapInfo, provider: provider, decode: nil,
             shouldInterpolate: false, intent: .defaultIntent
         ) else {
             return nil
         }
-        return ProcessedFrame(image: output, hash: hash)
+
+        let safeScale = max(1, scaleFactor)
+        if let trimBounds, trimBounds.width < width {
+            let cropRect = CGRect(x: trimBounds.minX, y: 0, width: trimBounds.width, height: height)
+            if let cropped = fullOutput.cropping(to: cropRect) {
+                let logical = CGSize(
+                    width: CGFloat(cropped.width) / safeScale,
+                    height: CGFloat(cropped.height) / safeScale
+                )
+                return ProcessedFrame(image: cropped, logicalSize: logical, hash: hash)
+            }
+        }
+
+        let logical = CGSize(width: CGFloat(width) / safeScale, height: CGFloat(height) / safeScale)
+        return ProcessedFrame(image: fullOutput, logicalSize: logical, hash: hash)
+    }
+
+    /// Trims wasted transparent left/right margins from status bar windows (such as Stats)
+    /// so live strips stay compact and render at crisp native font size without shrinking.
+    private static func horizontalInkBounds(
+        _ pixels: UnsafePointer<UInt8>, width: Int, height: Int, rowBytes: Int
+    ) -> (minX: Int, width: Int)? {
+        var minX = width
+        var maxX = -1
+        for y in 0..<height {
+            let row = pixels.advanced(by: y * rowBytes)
+            for x in 0..<width {
+                if row[x * 4 + 3] >= 12 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                }
+            }
+        }
+        guard maxX >= minX else { return nil }
+        let pad = 4 // ~2pt crisp margin at 2x Retina
+        let left = max(0, minX - pad)
+        let right = min(width - 1, maxX + pad)
+        let trimmedWidth = right - left + 1
+        guard trimmedWidth >= 16 else { return nil }
+        return (left, trimmedWidth)
     }
 
     private static func fastHash(_ ptr: UnsafePointer<UInt8>, byteCount: Int) -> UInt64 {

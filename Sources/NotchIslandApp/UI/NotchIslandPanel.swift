@@ -27,6 +27,7 @@ final class NotchIslandPanel: NSPanel {
         hidesOnDeactivate = false
         isMovable = false
         isReleasedWhenClosed = false
+        animationBehavior = .none
         collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .ignoresCycle, .stationary]
         title = "NotchIsland"
         contentView = canvasView
@@ -34,6 +35,7 @@ final class NotchIslandPanel: NSPanel {
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 
     override func cancelOperation(_ sender: Any?) {
         controller?.collapseNow()
@@ -80,7 +82,7 @@ final class NotchIslandPanel: NSPanel {
         )
         let desiredFrame = CGRect(x: minX, y: screenTopY - canvasHeight, width: canvasWidth, height: canvasHeight)
         if frame != desiredFrame {
-            setFrame(desiredFrame, display: false)
+            setFrame(desiredFrame, display: true)
         }
 
         canvasView.syncState(

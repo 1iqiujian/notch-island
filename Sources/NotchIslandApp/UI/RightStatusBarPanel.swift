@@ -26,6 +26,7 @@ final class RightStatusBarPanel: NSPanel {
         hidesOnDeactivate = false
         isMovable = false
         isReleasedWhenClosed = false
+        animationBehavior = .none
         collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .ignoresCycle, .stationary]
         title = "NotchIslandRightBar"
 
@@ -37,6 +38,7 @@ final class RightStatusBarPanel: NSPanel {
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 
     func update(geometry: ActiveDisplayGeometry, visible: Bool) {
         guard visible, geometry.rightBarWidth > 20 else {

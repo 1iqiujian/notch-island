@@ -20,12 +20,14 @@ final class LeftBackdropPanel: NSPanel {
         isMovable = false
         ignoresMouseEvents = true
         isReleasedWhenClosed = false
+        animationBehavior = .none
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
         title = "NotchIslandLeftBackdrop"
     }
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 
     func update(geometry: ActiveDisplayGeometry, visible: Bool) {
         guard visible, geometry.leftBarWidth > 1 else {

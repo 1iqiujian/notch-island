@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/macOS-26%2B%20Apple%20Silicon-000000?style=flat-square&logo=apple" alt="macOS 26+ Apple Silicon" />
   <img src="https://img.shields.io/badge/Swift-6.2%20Zero%20Deps-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6.2 Zero Dependencies" />
   <img src="https://img.shields.io/badge/Footprint-~27%20MB-2EA043?style=flat-square" alt="Footprint ~27 MB" />
-  <img src="https://img.shields.io/badge/License-MITNC--1.1-blue?style=flat-square" alt="License MITNC-1.1" />
+  <img src="https://img.shields.io/badge/License-MITNC--1.0%20(NO%20CLAUDE)-blue?style=flat-square" alt="License MITNC-1.0 (MIT + NO CLAUDE)" />
 </p>
 
 ---
@@ -192,4 +192,4 @@ notch-island/
 
 ## License
 
-This project is licensed under the **[MIT + No Capture License (MITNC-1.1)](LICENSE)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`, Source-Available). See [LICENSE](LICENSE) for the full text.
+This project is licensed under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). See [LICENSE](LICENSE) for the full text.

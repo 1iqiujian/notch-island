@@ -326,6 +326,11 @@ final class NotchIslandController {
     @ObservationIgnored private var isSystemAsleep = false
     @ObservationIgnored private var discoveredEntries: [StatusEntry] = []
     @ObservationIgnored private var discoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var discoveryGeneration: UInt64 = 0
+    @ObservationIgnored private var incrementalCommitGenerations: [pid_t: UInt64] = [:]
+    @ObservationIgnored private var pidProbeTasks: [pid_t: (id: UUID, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var expandedMenuBarWatchTask: Task<Void, Never>?
+    @ObservationIgnored private var rightBarBoundaryFollowUpTask: Task<Void, Never>?
     @ObservationIgnored private var badgeMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var badgeRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var fullscreenPeekTask: Task<Void, Never>?
@@ -348,7 +353,7 @@ final class NotchIslandController {
     @ObservationIgnored private var arrivalSessionTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var pendingArrivalSessionChecks: Set<String> = []
     @ObservationIgnored private var activeSessionWatchTask: Task<Void, Never>?
-    @ObservationIgnored private var activatedBadgeFollowUpTask: Task<Void, Never>?
+    @ObservationIgnored private var foregroundBadgeWatchTask: Task<Void, Never>?
     @ObservationIgnored private var monitorFeedbackDismissTask: Task<Void, Never>?
     @ObservationIgnored private var monitorFloatingNoticeDismissTask: Task<Void, Never>?
     @ObservationIgnored private var sessionFocusTask: Task<Void, Never>?
@@ -358,11 +363,11 @@ final class NotchIslandController {
     @ObservationIgnored private var isTerminating = false
 
     @ObservationIgnored private lazy var workspaceMonitor = WorkspaceEventMonitor(
-        onChange: { [weak self] in self?.refreshEntriesAsync() },
+        onProcessDelta: { [weak self] delta in self?.handleProcessLifecycleDelta(delta) },
         onActivate: { [weak self] in
             self?.refreshActiveDisplayAndFullscreen()
             self?.refreshBadgesAsync()
-            self?.scheduleActivatedAppBadgeFollowUpIfNeeded()
+            self?.updateForegroundBadgeWatcherIfNeeded()
             self?.refreshForegroundMenuBarEdgeAsync()
             self?.reconcileActiveSessionTaskBubblesAsync()
             self?.updateActiveSessionWatcherIfNeeded()
@@ -492,9 +497,15 @@ final class NotchIslandController {
         temporarySeparatorRestoreTask?.cancel()
         relaunchHintDismissTask?.cancel()
         discoveryTask?.cancel()
+        cancelAllPIDProbeTasks()
+        expandedMenuBarWatchTask?.cancel()
+        expandedMenuBarWatchTask = nil
+        rightBarBoundaryFollowUpTask?.cancel()
+        rightBarBoundaryFollowUpTask = nil
         badgeMonitorTask?.cancel()
         badgeRefreshTask?.cancel()
-        activatedBadgeFollowUpTask?.cancel()
+        foregroundBadgeWatchTask?.cancel()
+        foregroundBadgeWatchTask = nil
         sessionFocusTask?.cancel()
         menuBarEdgeTask?.cancel()
         activeSessionWatchTask?.cancel()
@@ -623,13 +634,12 @@ final class NotchIslandController {
             }
 
             try? await Task.sleep(for: .milliseconds(160))
+            let scanStartGen = self.nextDiscoveryGeneration()
             let finalDiscovery = await statusService.discoverEntries()
             guard !Task.isCancelled else { return }
             self.draftRightBarIDs = nil
             self.draftIslandIDs = nil
-            self.discoveredEntries = finalDiscovery
-            self.refreshSeparatorBoundaryCache()
-            self.reconcile()
+            self.commitFullDiscovery(finalDiscovery, scanStartGeneration: scanStartGen)
 
             if let firstRelaunch = relaunchScheduled.first {
                 let names = relaunchScheduled.map(\.appName).joined(separator: "、")
@@ -1020,12 +1030,17 @@ final class NotchIslandController {
         guard asleep != isSystemAsleep, !isTerminating else { return }
         isSystemAsleep = asleep
         if asleep {
+            cancelAllPIDProbeTasks()
+            expandedMenuBarWatchTask?.cancel()
+            expandedMenuBarWatchTask = nil
+            rightBarBoundaryFollowUpTask?.cancel()
+            rightBarBoundaryFollowUpTask = nil
             badgeMonitorTask?.cancel()
             badgeMonitorTask = nil
             badgeRefreshTask?.cancel()
             badgeRefreshTask = nil
-            activatedBadgeFollowUpTask?.cancel()
-            activatedBadgeFollowUpTask = nil
+            foregroundBadgeWatchTask?.cancel()
+            foregroundBadgeWatchTask = nil
             menuBarEdgeTask?.cancel()
             menuBarEdgeTask = nil
             activeSessionWatchTask?.cancel()
@@ -1036,11 +1051,14 @@ final class NotchIslandController {
             updateFullscreenPeekWatcher(active: false)
         } else {
             refreshActiveDisplayAndFullscreen(forceSync: true)
+            refreshEntriesAsync()
             startBadgeMonitor()
             refreshBadgesAsync()
+            updateForegroundBadgeWatcherIfNeeded()
             syncSystemMonitorService()
             refreshForegroundMenuBarEdgeAsync()
             updateActiveSessionWatcherIfNeeded()
+            updateExpandedMenuBarWatcherIfNeeded()
         }
     }
 
@@ -1059,6 +1077,7 @@ final class NotchIslandController {
             refreshHookInstallStatus()
             updateOutsideClickMonitor()
         }
+        updateExpandedMenuBarWatcherIfNeeded()
         updateTaskClockIfNeeded()
         syncWindows()
     }
@@ -1114,6 +1133,7 @@ final class NotchIslandController {
         draftRightBarIDs = nil
         draftIslandIDs = nil
         islandState = .collapsed
+        updateExpandedMenuBarWatcherIfNeeded()
         updateTaskClockIfNeeded()
         syncWindows()
     }
@@ -1207,6 +1227,10 @@ final class NotchIslandController {
     }
 
     func openOwningApplication(for entry: StatusEntry) {
+        defer {
+            refreshBadgesAsync()
+            updateForegroundBadgeWatcherIfNeeded()
+        }
         if let appPath = entry.appBundlePath, FileManager.default.fileExists(atPath: appPath) {
             let appURL = URL(fileURLWithPath: appPath)
             let config = NSWorkspace.OpenConfiguration()
@@ -1373,6 +1397,7 @@ final class NotchIslandController {
     func toggleSettingsView() {
         if isSettingsExpanded {
             isSettingsExpanded = false
+            updateExpandedMenuBarWatcherIfNeeded()
             syncWindows()
         } else {
             openSettingsPanel()
@@ -1447,6 +1472,217 @@ final class NotchIslandController {
 
     // MARK: - FloatBar Tray Engine
 
+    private func nextDiscoveryGeneration() -> UInt64 {
+        discoveryGeneration &+= 1
+        return discoveryGeneration
+    }
+
+    private func currentLivePIDs() -> Set<pid_t> {
+        var pids: Set<pid_t> = []
+        let apps = NSWorkspace.shared.runningApplications
+        pids.reserveCapacity(apps.count)
+        for app in apps where !app.isTerminated {
+            pids.insert(app.processIdentifier)
+        }
+        return pids
+    }
+
+    private func cancelAllPIDProbeTasks() {
+        for entry in pidProbeTasks.values { entry.task.cancel() }
+        pidProbeTasks.removeAll()
+    }
+
+    private func handleProcessLifecycleDelta(_ delta: ProcessLifecycleDelta) {
+        guard !isTerminating, !isSystemAsleep else { return }
+
+        // 1. Instant 0ms removal for terminated PIDs (covers LSUIElement & background helpers too).
+        if !delta.terminatedPIDs.isEmpty {
+            for pid in delta.terminatedPIDs {
+                pidProbeTasks.removeValue(forKey: pid)?.task.cancel()
+                incrementalCommitGenerations.removeValue(forKey: pid)
+            }
+            let removedAnyRightBarEntry = discoveredEntries.contains {
+                delta.terminatedPIDs.contains($0.pid) && isEntryVisibleOnNativeRightBar($0)
+            }
+            let pruned = StatusDiscoveryMerger.removeEntries(in: discoveredEntries, forPIDs: delta.terminatedPIDs)
+            if pruned.count != discoveredEntries.count {
+                discoveredEntries = pruned
+                refreshSeparatorBoundaryCache()
+                reconcile()
+                if removedAnyRightBarEntry {
+                    scheduleRightBarBoundaryFollowUp()
+                }
+            }
+        }
+
+        guard isAccessibilityTrusted else { return }
+
+        // 2. Targeted per-PID probing for newly launched processes (fast native & slow Electron apps).
+        for pid in delta.launchedPIDs {
+            guard shouldProbeRunningProcess(pid: pid) else { continue }
+            scheduleLaunchProbe(for: pid, immediate: false)
+        }
+
+        // 3. Regular app didLaunch signal: fire an immediate targeted probe if not discovered yet.
+        for pid in delta.readyPIDs {
+            guard !discoveredEntries.contains(where: { $0.pid == pid }),
+                  shouldProbeRunningProcess(pid: pid)
+            else { continue }
+            scheduleLaunchProbe(for: pid, immediate: true)
+        }
+    }
+
+    private func shouldProbeRunningProcess(pid: pid_t) -> Bool {
+        guard pid != ProcessInfo.processInfo.processIdentifier,
+              let app = NSRunningApplication(processIdentifier: pid),
+              !app.isTerminated
+        else { return false }
+        let name = app.localizedName ?? app.bundleIdentifier ?? app.executableURL?.lastPathComponent ?? ""
+        return !StatusDiscoveryFilter.shouldSkipDiscovery(
+            bundleIdentifier: app.bundleIdentifier,
+            bundlePath: app.bundleURL?.path,
+            appName: name
+        )
+    }
+
+    private func scheduleLaunchProbe(for pid: pid_t, immediate: Bool) {
+        pidProbeTasks.removeValue(forKey: pid)?.task.cancel()
+        let probeID = UUID()
+        let delaysMs: [Int] = immediate
+            ? [0, 400, 1_200, 2_500, 5_000, 8_500]
+            : [250, 800, 1_800, 3_500, 6_000, 9_500]
+
+        let task = Task(priority: .userInitiated) { [weak self, statusService] in
+            defer {
+                if self?.pidProbeTasks[pid]?.id == probeID {
+                    self?.pidProbeTasks.removeValue(forKey: pid)
+                }
+            }
+            let clock = ContinuousClock()
+            let origin = clock.now
+
+            for delayMs in delaysMs {
+                if delayMs > 0 {
+                    do {
+                        try await clock.sleep(until: origin + .milliseconds(delayMs))
+                    } catch {
+                        return
+                    }
+                }
+                guard !Task.isCancelled, let self, !self.isTerminating, !self.isSystemAsleep else { return }
+                guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
+
+                let found = await statusService.discoverEntries(forPIDs: [pid])
+                guard !Task.isCancelled, !self.isTerminating, !self.isSystemAsleep else { return }
+                guard let stillAlive = NSRunningApplication(processIdentifier: pid), !stillAlive.isTerminated else { return }
+
+                if !found.isEmpty {
+                    self.applyIncrementalDiscovery(forPID: pid, entries: found)
+                    // Newly mounted macOS 26 status items briefly sit on the visible right bar before
+                    // ControlCenter pushes them behind our wide separator (~200ms). Re-check once to
+                    // lock in the final right-bar vs island placement and catch companion items.
+                    do {
+                        try await clock.sleep(for: .milliseconds(400))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled, !self.isTerminating, !self.isSystemAsleep,
+                          let liveAfter = NSRunningApplication(processIdentifier: pid), !liveAfter.isTerminated
+                    else { return }
+                    let settled = await statusService.discoverEntries(forPIDs: [pid])
+                    guard !Task.isCancelled, !self.isTerminating else { return }
+                    if !settled.isEmpty {
+                        self.applyIncrementalDiscovery(forPID: pid, entries: settled)
+                    }
+                    return
+                }
+            }
+        }
+        pidProbeTasks[pid] = (id: probeID, task: task)
+    }
+
+    private func applyIncrementalDiscovery(forPID pid: pid_t, entries: [StatusEntry]) {
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
+        let updated = StatusDiscoveryMerger.replaceEntries(in: discoveredEntries, forPID: pid, with: entries)
+        incrementalCommitGenerations[pid] = nextDiscoveryGeneration()
+        guard updated != discoveredEntries else { return }
+        discoveredEntries = updated
+        refreshSeparatorBoundaryCache()
+        reconcile()
+    }
+
+    private func commitFullDiscovery(_ entries: [StatusEntry], scanStartGeneration: UInt64) {
+        let livePIDs = currentLivePIDs()
+        let merged = StatusDiscoveryMerger.mergeFullScan(
+            scanned: entries,
+            current: discoveredEntries,
+            livePIDs: livePIDs,
+            incrementalGenerations: incrementalCommitGenerations,
+            scanStartGeneration: scanStartGeneration
+        )
+        incrementalCommitGenerations = incrementalCommitGenerations.filter { livePIDs.contains($0.key) }
+        discoveredEntries = merged
+        refreshSeparatorBoundaryCache()
+        reconcile()
+    }
+
+    private func scheduleRightBarBoundaryFollowUp() {
+        rightBarBoundaryFollowUpTask?.cancel()
+        rightBarBoundaryFollowUpTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(280))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self, !self.isTerminating, !self.isSystemAsleep else { return }
+            self.rightBarBoundaryFollowUpTask = nil
+            let prevBoundary = self.cachedSeparatorRightX
+            let prevLeftEdge = self.cachedVisibleRightBarLeftEdge
+            self.refreshSeparatorBoundaryCache()
+            if self.cachedSeparatorRightX != prevBoundary || self.cachedVisibleRightBarLeftEdge != prevLeftEdge {
+                self.syncSystemMonitorWindow()
+            }
+        }
+    }
+
+    /// Lightweight Layer-25 window-ID watcher active ONLY while the tray drawer is expanded (0% idle CPU
+    /// while collapsed). Catches already-running apps that dynamically toggle their status bar icon on/off
+    /// or native Command-drag reordering without restarting any process.
+    private func updateExpandedMenuBarWatcherIfNeeded() {
+        let shouldWatch = islandState.isExpanded
+            && (islandState.activeTab ?? .tray) == .tray
+            && !isSettingsExpanded
+            && isAccessibilityTrusted
+            && !isSystemAsleep
+            && !isTerminating
+        guard shouldWatch else {
+            expandedMenuBarWatchTask?.cancel()
+            expandedMenuBarWatchTask = nil
+            return
+        }
+        guard expandedMenuBarWatchTask == nil else { return }
+        expandedMenuBarWatchTask = Task(priority: .utility) { [weak self, statusService] in
+            let clock = ContinuousClock()
+            var lastSignature = await statusService.mountedMenuBarWindowIDs()
+            while !Task.isCancelled {
+                do {
+                    try await clock.sleep(for: .milliseconds(1_200))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self, !self.isTerminating, !self.isSystemAsleep else { return }
+                let current = await statusService.mountedMenuBarWindowIDs()
+                guard !Task.isCancelled else { return }
+                if current != lastSignature {
+                    lastSignature = current
+                    if !self.isMovingTopBarEntry && self.entryActionTask == nil && !self.isRefreshing {
+                        self.refreshEntriesAsync()
+                    }
+                }
+            }
+        }
+    }
+
     func refreshEntriesAsync() {
         guard !isTerminating else { return }
         let wasTrusted = isAccessibilityTrusted
@@ -1456,18 +1692,21 @@ final class NotchIslandController {
             if isAccessibilityTrusted {
                 permissionWindow?.dismissWindow()
             }
+            updateExpandedMenuBarWatcherIfNeeded()
         }
 
         let previous = discoveryTask
         previous?.cancel()
         guard isAccessibilityTrusted else {
             isRefreshing = false
+            cancelAllPIDProbeTasks()
             discoveredEntries = []
             reconcile()
             return
         }
 
         isRefreshing = true
+        let scanStartGen = nextDiscoveryGeneration()
         discoveryTask = Task(priority: .userInitiated) { [weak self, statusService] in
             await previous?.value
             guard !Task.isCancelled else { return }
@@ -1475,9 +1714,7 @@ final class NotchIslandController {
             guard !Task.isCancelled, let self else { return }
             self.discoveryTask = nil
             self.isRefreshing = false
-            self.discoveredEntries = entries
-            self.refreshSeparatorBoundaryCache()
-            self.reconcile()
+            self.commitFullDiscovery(entries, scanStartGeneration: scanStartGen)
         }
     }
 
@@ -1761,33 +1998,58 @@ final class NotchIslandController {
         badgeMonitorTask = Task { [weak self] in
             let clock = ContinuousClock()
             while !Task.isCancelled {
+                let interval: Duration = (self?.unreadApps.isEmpty == false) ? .seconds(3) : .seconds(6)
                 do {
-                    try await clock.sleep(for: .seconds(8))
+                    try await clock.sleep(for: interval)
                 } catch {
                     return
                 }
                 guard !Task.isCancelled, let self else { return }
-                self.refreshBadgesAsync()
+                if self.foregroundBadgeWatchTask == nil {
+                    self.refreshBadgesAsync()
+                }
             }
         }
     }
 
-    private func scheduleActivatedAppBadgeFollowUpIfNeeded() {
-        activatedBadgeFollowUpTask?.cancel()
-        activatedBadgeFollowUpTask = nil
+    private var hasVisibleFrontmostUnreadBubble: Bool {
         guard !isSystemAsleep, !isTerminating,
-              let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-              unreadApps.contains(where: { $0.entry.bundleIdentifier == frontBundleID })
-        else { return }
-        activatedBadgeFollowUpTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(1_800))
-            } catch {
-                return
+              let front = NSWorkspace.shared.frontmostApplication
+        else { return false }
+        let frontPath = front.bundleURL?.path
+        let frontBundleID = front.bundleIdentifier
+        return unreadApps.contains { pair in
+            let dedupKey = Self.unreadDedupKey(for: pair.entry)
+            guard !unreadDismissalTracker.isDismissed(key: dedupKey, currentBadge: pair.badge) else {
+                return false
             }
-            guard !Task.isCancelled, let self else { return }
-            self.activatedBadgeFollowUpTask = nil
-            self.refreshBadgesAsync()
+            return pair.entry.matchesApplication(bundlePath: frontPath, bundleIdentifier: frontBundleID)
+        }
+    }
+
+    /// Runs a lightweight 350ms badge check ONLY while the frontmost app currently has a visible
+    /// unread bubble (including helper-hosted apps like Feishu/`Lark Helper`), so clearing a chat
+    /// dismisses or decrements the bubble almost immediately with zero background polling overhead.
+    private func updateForegroundBadgeWatcherIfNeeded() {
+        guard hasVisibleFrontmostUnreadBubble else {
+            foregroundBadgeWatchTask?.cancel()
+            foregroundBadgeWatchTask = nil
+            return
+        }
+        guard foregroundBadgeWatchTask == nil else { return }
+        foregroundBadgeWatchTask = Task(priority: .utility) { [weak self] in
+            let clock = ContinuousClock()
+            while !Task.isCancelled {
+                do {
+                    try await clock.sleep(for: .milliseconds(350))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self, !self.isTerminating, !self.isSystemAsleep else { return }
+                guard self.hasVisibleFrontmostUnreadBubble else { break }
+                self.refreshBadgesAsync()
+            }
+            self?.foregroundBadgeWatchTask = nil
         }
     }
 
@@ -1802,6 +2064,7 @@ final class NotchIslandController {
             if !entryBadges.isEmpty {
                 entryBadges = [:]
                 updateUnreadNotificationTracker()
+                updateForegroundBadgeWatcherIfNeeded()
                 syncWindows()
             }
             return
@@ -1811,10 +2074,12 @@ final class NotchIslandController {
             let updated = await badgeService.readBadges(for: candidates)
             guard !Task.isCancelled, let self else { return }
             self.badgeRefreshTask = nil
-            guard updated != self.entryBadges else { return }
-            self.entryBadges = updated
-            self.updateUnreadNotificationTracker()
-            self.syncWindows()
+            if updated != self.entryBadges {
+                self.entryBadges = updated
+                self.updateUnreadNotificationTracker()
+                self.syncWindows()
+            }
+            self.updateForegroundBadgeWatcherIfNeeded()
         }
     }
 
@@ -2015,7 +2280,7 @@ final class NotchIslandController {
             let activeTaskID = await integration.activeSessionTaskIDIfFrontmost()
             guard !Task.isCancelled, let self else { return }
             if let activeTaskID, activeTaskID.lowercased() == taskID.lowercased() {
-                if self.taskStore.setBubbleExpiration(Date().addingTimeInterval(2.5), for: taskID) {
+                if self.taskStore.setBubbleExpiration(Date().addingTimeInterval(1.4), for: taskID) {
                     self.scheduleTaskBubbleExpirationIfNeeded()
                     self.syncWindows()
                 }
@@ -2061,7 +2326,7 @@ final class NotchIslandController {
         }
     }
 
-    /// Runs a lightweight 1.5s active-session check ONLY while both:
+    /// Runs a lightweight 350ms active-session check ONLY while both:
     /// (1) an integrated source has a persistent actionable bubble, AND
     /// (2) that source's host app is currently frontmost. Zero overhead otherwise.
     private func updateActiveSessionWatcherIfNeeded() {
@@ -2086,7 +2351,7 @@ final class NotchIslandController {
             let clock = ContinuousClock()
             while !Task.isCancelled {
                 do {
-                    try await clock.sleep(for: .milliseconds(1_500))
+                    try await clock.sleep(for: .milliseconds(350))
                 } catch {
                     return
                 }
@@ -2167,6 +2432,7 @@ final class NotchIslandController {
 
     func dismissUnreadBubble(dedupKey: String, badge: NotificationBadge) {
         unreadDismissalTracker.dismiss(key: dedupKey, badge: badge)
+        updateForegroundBadgeWatcherIfNeeded()
         syncWindows()
     }
 
@@ -2198,6 +2464,7 @@ final class NotchIslandController {
         updateOutsideClickMonitor()
         scheduleTaskBubbleExpirationIfNeeded()
         updateActiveSessionWatcherIfNeeded()
+        updateForegroundBadgeWatcherIfNeeded()
         syncWindows()
     }
 

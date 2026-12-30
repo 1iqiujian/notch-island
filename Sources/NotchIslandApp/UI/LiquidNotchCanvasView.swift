@@ -660,9 +660,9 @@ final class LiquidNotchCanvasView: NSView {
         let isBubblingOut = bubbleAppearSpring.target > 0.5
         // Spit-out (0.48 / 0.68): organic central bead emergence -> C² necking -> soft settle;
         // Expand merge (0.30 / 0.90): brisk magnetic pull into the descending obsidian wave;
-        // Collapsed dismiss (0.42 / 0.86): exact time-reversed merge back into the flat notch.
-        let bubbleResponse = isBubblingOut ? 0.48 : (isExpanded ? 0.30 : 0.42)
-        let bubbleDamping = isBubblingOut ? 0.68 : (isExpanded ? 0.90 : 0.86)
+        // Collapsed dismiss (0.32 / 0.90): crisp, swift liquid merge back into the flat notch.
+        let bubbleResponse = isBubblingOut ? 0.48 : (isExpanded ? 0.30 : 0.32)
+        let bubbleDamping = isBubblingOut ? 0.68 : 0.90
         active = bubbleAppearSpring.step(
             dt: dt, response: bubbleResponse, dampingRatio: bubbleDamping,
             positionEpsilon: 0.002, velocityEpsilon: 0.01

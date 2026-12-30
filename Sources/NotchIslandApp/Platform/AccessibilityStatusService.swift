@@ -22,18 +22,45 @@ final class AccessibilityStatusService: StatusEntryInteracting {
         guard AXIsProcessTrusted() else { return [] }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let applications = NSWorkspace.shared.runningApplications.compactMap { app -> ApplicationSnapshot? in
-            guard !app.isTerminated, app.processIdentifier != ownPID else { return nil }
-            return ApplicationSnapshot(
-                pid: app.processIdentifier,
-                bundleIdentifier: app.bundleIdentifier,
-                name: app.localizedName ?? app.bundleIdentifier ?? app.executableURL?.lastPathComponent ?? "未知应用",
-                bundlePath: app.bundleURL?.path,
-                isInteractive: app.activationPolicy != .prohibited
-            )
+            snapshot(for: app, ownPID: ownPID)
         }
         let runningKeys = Set(applications.map { Self.iconKey(bundleIdentifier: $0.bundleIdentifier, pid: $0.pid) })
         icons = icons.filter { runningKeys.contains($0.key) }
         return await AccessibilityWorker.discover(applications, displays: DisplayGeometry.current())
+    }
+
+    func discoverEntries(forPIDs pids: [pid_t]) async -> [StatusEntry] {
+        guard AXIsProcessTrusted(), !pids.isEmpty else { return [] }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let snapshots = pids.compactMap { pid -> ApplicationSnapshot? in
+            guard pid != ownPID, let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+            return snapshot(for: app, ownPID: ownPID)
+        }
+        guard !snapshots.isEmpty else { return [] }
+        return await AccessibilityWorker.discoverTargeted(snapshots, displays: DisplayGeometry.current())
+    }
+
+    func mountedMenuBarWindowIDs() async -> Set<Int64> {
+        await AccessibilityWorker.mountedMenuBarWindowIDs()
+    }
+
+    private func snapshot(for app: NSRunningApplication, ownPID: pid_t) -> ApplicationSnapshot? {
+        guard !app.isTerminated, app.processIdentifier != ownPID else { return nil }
+        let name = app.localizedName ?? app.bundleIdentifier ?? app.executableURL?.lastPathComponent ?? "未知应用"
+        let bundleID = app.bundleIdentifier
+        let bundlePath = app.bundleURL?.path
+        guard !StatusDiscoveryFilter.shouldSkipDiscovery(
+            bundleIdentifier: bundleID,
+            bundlePath: bundlePath,
+            appName: name
+        ) else { return nil }
+        return ApplicationSnapshot(
+            pid: app.processIdentifier,
+            bundleIdentifier: bundleID,
+            name: name,
+            bundlePath: bundlePath,
+            isInteractive: app.activationPolicy != .prohibited
+        )
     }
 
     func icon(for entry: StatusEntry) -> NSImage {
@@ -218,22 +245,43 @@ private enum RevealResult: Sendable {
 
 private nonisolated enum AccessibilityWorker {
     private static let logger = Logger(subsystem: "com.jensen.notchisland", category: "Accessibility")
-    private static let systemBundles: Set<String> = [
-        "com.apple.controlcenter", "com.apple.systemuiserver", "com.apple.TextInputMenuAgent",
-        "com.apple.Spotlight", "com.apple.Siri", "com.apple.notificationcenterui",
-    ]
 
     @concurrent
     static func discover(_ applications: [ApplicationSnapshot], displays: DisplayGeometry) async -> [StatusEntry] {
         guard !Task.isCancelled else { return [] }
         let windowOwners = Set(onScreenWindows().compactMap { $0[kCGWindowOwnerPID as String] as? pid_t })
         let candidates = applications.filter { app in
-            app.isInteractive || windowOwners.contains(app.pid) || isSystemItem(app)
+            app.isInteractive || windowOwners.contains(app.pid)
                 || app.bundlePath.map { $0.hasSuffix(".app") && !$0.hasPrefix("/System/") } == true
         }
+        return await scan(candidates, displays: displays, maxConcurrency: 8)
+    }
+
+    @concurrent
+    static func discoverTargeted(_ applications: [ApplicationSnapshot], displays: DisplayGeometry) async -> [StatusEntry] {
+        guard !Task.isCancelled, !applications.isEmpty else { return [] }
+        return await scan(applications, displays: displays, maxConcurrency: min(4, applications.count))
+    }
+
+    @concurrent
+    static func mountedMenuBarWindowIDs() async -> Set<Int64> {
+        guard !Task.isCancelled else { return [] }
+        return Set(
+            menuBarWindowRecords()
+                .filter { $0.rect.width < 1000 }
+                .map(\.wid)
+        )
+    }
+
+    private static func scan(
+        _ candidates: [ApplicationSnapshot],
+        displays: DisplayGeometry,
+        maxConcurrency: Int
+    ) async -> [StatusEntry] {
+        guard !Task.isCancelled, !candidates.isEmpty else { return [] }
         return await withTaskGroup(of: [StatusEntry].self) { group in
             var remaining = candidates.makeIterator()
-            for _ in 0..<4 {
+            for _ in 0..<max(1, maxConcurrency) {
                 guard let app = remaining.next() else { break }
                 _ = group.addTaskUnlessCancelled { entries(for: app, displays: displays) }
             }
@@ -278,8 +326,7 @@ private nonisolated enum AccessibilityWorker {
     }
 
     private static func isSystemItem(_ app: ApplicationSnapshot) -> Bool {
-        app.bundlePath?.hasPrefix("/System/Library/CoreServices/") == true
-            || app.bundleIdentifier.map { systemBundles.contains($0) } == true
+        StatusDiscoveryFilter.isSystemItem(bundleIdentifier: app.bundleIdentifier, bundlePath: app.bundlePath)
     }
 
     @concurrent

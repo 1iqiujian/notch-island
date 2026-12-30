@@ -590,6 +590,94 @@ struct NotchIslandSpecsRunner {
         check("Toggling metrics preserves at least one active metric",
               monitorState.enabledSystemMonitorMetrics == [.cpu])
 
+        // Status discovery candidate filtering & race-free incremental/full merge specs
+        check("Discovery filter skips system agents, XPCs, WebKit, and Electron renderer workers",
+              StatusDiscoveryFilter.shouldSkipDiscovery(
+                  bundleIdentifier: "com.apple.controlcenter",
+                  bundlePath: "/System/Library/CoreServices/ControlCenter.app",
+                  appName: "控制中心"
+              )
+              && StatusDiscoveryFilter.shouldSkipDiscovery(
+                  bundleIdentifier: "com.apple.WebKit.WebContent",
+                  bundlePath: nil,
+                  appName: "Cockpit Tools Web Content"
+              )
+              && StatusDiscoveryFilter.shouldSkipDiscovery(
+                  bundleIdentifier: "com.apple.dock.external.extra.arm64",
+                  bundlePath: "/System/Library/CoreServices/Dock.app/Contents/XPCServices/com.apple.dock.external.extra.arm64.xpc",
+                  appName: "Dock Extra (cmux.app)"
+              )
+              && StatusDiscoveryFilter.shouldSkipDiscovery(
+                  bundleIdentifier: "com.tencent.flue.helper.renderer",
+                  bundlePath: "/Applications/WeChat.app/Contents/MacOS/WeChatAppEx.app/Contents/Frameworks/Helpers/WeChatAppEx Helper (Renderer).app",
+                  appName: "WeChatAppEx Helper (Renderer)"
+              ))
+        check("Discovery filter preserves LSUIElement apps, regular apps, and tray helpers like Lark Helper",
+              !StatusDiscoveryFilter.shouldSkipDiscovery(
+                  bundleIdentifier: "com.electron.lark.helper",
+                  bundlePath: "/Applications/Lark.app/Contents/Frameworks/Lark Framework.framework/Versions/147/Helpers/Lark Helper.app",
+                  appName: "Lark Helper"
+              )
+              && !StatusDiscoveryFilter.shouldSkipDiscovery(
+                  bundleIdentifier: "com.Snipaste",
+                  bundlePath: "/Applications/Snipaste.app",
+                  appName: "Snipaste"
+              )
+              && !StatusDiscoveryFilter.shouldSkipDiscovery(
+                  bundleIdentifier: nil,
+                  bundlePath: nil,
+                  appName: "swift-frontend"
+              ))
+
+        let liveAlpha = entry("Alpha", pid: 101)
+        let dyingBravo = entry("Bravo", pid: 102)
+        let freshCharlie = entry("Charlie", pid: 103)
+        let prunedList = StatusDiscoveryMerger.removeEntries(in: [liveAlpha, dyingBravo], forPIDs: [102])
+        check("Incremental removal drops terminated PIDs immediately",
+              prunedList == [liveAlpha])
+        let addedList = StatusDiscoveryMerger.replaceEntries(in: prunedList, forPID: 103, with: [freshCharlie])
+        check("Incremental upsert adds newly discovered PID entries without clobbering others",
+              addedList == [liveAlpha, freshCharlie])
+        let mergedFull = StatusDiscoveryMerger.mergeFullScan(
+            scanned: [liveAlpha, dyingBravo],
+            current: addedList,
+            livePIDs: [101, 103],
+            incrementalGenerations: [103: 5],
+            scanStartGeneration: 4
+        )
+        check("Full scan merge drops already-terminated zombies and preserves fresher incremental PID discoveries",
+              mergedFull == [liveAlpha, freshCharlie])
+        let settledCharlie = StatusEntry(
+            id: freshCharlie.id, pid: 103, bundleIdentifier: freshCharlie.bundleIdentifier,
+            appName: "Charlie", itemIndex: 0, axIdentifier: "", axTitle: "", axDescription: "",
+            frame: EntryRect(x: -4100, y: 4, width: 32, height: 24),
+            isOccludedByNotch: true, isSystemItem: false
+        )
+        let mergedWithFullCharlie = StatusDiscoveryMerger.mergeFullScan(
+            scanned: [liveAlpha, settledCharlie],
+            current: addedList,
+            livePIDs: [101, 103],
+            incrementalGenerations: [103: 5],
+            scanStartGeneration: 4
+        )
+        check("Full scan merge prefers scanned entries when the newer PID is already included in the full scan",
+              mergedWithFullCharlie == [liveAlpha, settledCharlie])
+
+        let larkHelperEntry = StatusEntry(
+            id: StatusEntryID(bundleIdentifier: "com.electron.lark.helper", appName: "Lark Helper", axIdentifier: "", itemIndex: 0),
+            pid: 2190,
+            bundleIdentifier: "com.electron.lark.helper",
+            appBundlePath: "/Applications/Lark.app/Contents/Frameworks/Lark Framework.framework/Versions/147/Helpers/Lark Helper.app",
+            appName: "Lark Helper",
+            itemIndex: 0, axIdentifier: "", axTitle: "", axDescription: "",
+            frame: EntryRect(x: -3840, y: 4, width: 36, height: 24),
+            isOccludedByNotch: true, isSystemItem: false
+        )
+        check("Status entry matches enclosing host app even when tray icon belongs to a nested helper bundle",
+              larkHelperEntry.matchesApplication(bundlePath: "/Applications/Lark.app", bundleIdentifier: "com.electron.lark")
+              && !larkHelperEntry.matchesApplication(bundlePath: "/Applications/WeChat.app", bundleIdentifier: "com.tencent.xinWeChat")
+              && liveAlpha.matchesApplication(bundlePath: nil, bundleIdentifier: "com.example.alpha"))
+
         print("NotchIslandSpecs: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

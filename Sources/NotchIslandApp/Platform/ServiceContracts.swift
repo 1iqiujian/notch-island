@@ -15,6 +15,8 @@ enum MenuBarMoveOutcome: Equatable, Sendable {
 protocol StatusEntryInteracting {
     func isAccessibilityTrusted(promptIfNeeded: Bool) -> Bool
     func discoverEntries() async -> [StatusEntry]
+    func discoverEntries(forPIDs pids: [pid_t]) async -> [StatusEntry]
+    func mountedMenuBarWindowIDs() async -> Set<Int64>
     func icon(for entry: StatusEntry) -> NSImage
     func readMirroredMenu(for entry: StatusEntry) async -> [MirroredMenuNode]
     func pressMirroredMenuItem(for entry: StatusEntry, path: [Int]) async -> TriggerOutcome

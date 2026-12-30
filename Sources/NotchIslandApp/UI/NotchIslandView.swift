@@ -127,9 +127,18 @@ struct NotchDrawerContentView: View {
                     active: controller.state.isDrawerPinned
                 ) { controller.toggleDrawerPinned() }
 
-                headerIconButton("arrow.clockwise", help: "刷新状态栏图标") {
+                Button {
                     controller.refreshEntriesAsync()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(controller.isRefreshing ? Color.white.opacity(0.95) : Color.white.opacity(0.72))
+                        .symbolEffect(.rotate, options: .repeating, isActive: controller.isRefreshing)
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.07), in: .circle)
                 }
+                .buttonStyle(.plain)
+                .help(controller.isRefreshing ? "正在同步状态栏图标…" : "刷新状态栏图标")
 
                 headerIconButton(
                     "gearshape",

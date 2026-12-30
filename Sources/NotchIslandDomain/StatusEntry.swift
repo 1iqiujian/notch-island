@@ -138,6 +138,27 @@ public struct StatusEntry: Identifiable, Equatable, Sendable {
         }
         return parts.joined(separator: " · ")
     }
+
+    /// Matches a running application (such as the frontmost app) against this status entry by either
+    /// enclosing `.app` bundle path (bridging helpers like `Lark Helper.app` -> `/Applications/Lark.app`)
+    /// or direct bundle identifier.
+    public func matchesApplication(bundlePath: String?, bundleIdentifier: String?) -> Bool {
+        if let entryPath = appBundlePath,
+           let targetPath = AppBundlePath.enclosingAppPath(bundlePath),
+           entryPath == targetPath
+        {
+            return true
+        }
+        if let entryBundleID = self.bundleIdentifier,
+           !entryBundleID.isEmpty,
+           let targetBundleID = bundleIdentifier,
+           !targetBundleID.isEmpty,
+           entryBundleID == targetBundleID
+        {
+            return true
+        }
+        return false
+    }
 }
 
 public enum BadgeFormatter {
@@ -263,4 +284,131 @@ public enum TriggerOutcome: Equatable, Sendable {
     case accessibilityDenied
     case entryNotFound
     case actionFailed(code: Int32)
+}
+
+/// Filters out system services, XPC helpers, and browser/Electron renderers that never expose
+/// third-party status bar items, while preserving tray helper apps such as `Lark Helper`.
+public enum StatusDiscoveryFilter {
+    private static let systemBundles: Set<String> = [
+        "com.apple.controlcenter",
+        "com.apple.systemuiserver",
+        "com.apple.TextInputMenuAgent",
+        "com.apple.Spotlight",
+        "com.apple.Siri",
+        "com.apple.notificationcenterui",
+    ]
+
+    private static let skippedBundlePrefixes: [String] = [
+        "com.apple.WebKit.",
+        "com.apple.dock.",
+    ]
+
+    private static let skippedSystemPathPrefixes: [String] = [
+        "/System/Library/CoreServices/",
+        "/System/Library/PrivateFrameworks/",
+        "/System/Library/Frameworks/",
+        "/System/Volumes/Preboot/Cryptexes/OS/System/Library/",
+        "/System/Volumes/Preboot/Cryptexes/Incoming/OS/System/Library/",
+    ]
+
+    private static let workerBundleSuffixes: [String] = [
+        ".renderer",
+        ".gpu",
+        ".plugin",
+        ".network",
+        ".storage",
+        ".utility",
+    ]
+
+    private static let workerNameSuffixes: [String] = [
+        " (Renderer)",
+        " (GPU)",
+        " (Plugin)",
+    ]
+
+    public static func isSystemItem(bundleIdentifier: String?, bundlePath: String?) -> Bool {
+        if bundlePath?.hasPrefix("/System/Library/CoreServices/") == true {
+            return true
+        }
+        if let bundleIdentifier, systemBundles.contains(bundleIdentifier) {
+            return true
+        }
+        return false
+    }
+
+    public static func shouldSkipDiscovery(
+        bundleIdentifier: String?,
+        bundlePath: String?,
+        appName: String
+    ) -> Bool {
+        if isSystemItem(bundleIdentifier: bundleIdentifier, bundlePath: bundlePath) {
+            return true
+        }
+        if let path = bundlePath {
+            if path.hasSuffix(".xpc") {
+                return true
+            }
+            if skippedSystemPathPrefixes.contains(where: { path.hasPrefix($0) }) {
+                return true
+            }
+        }
+        if let bundleIdentifier {
+            if skippedBundlePrefixes.contains(where: { bundleIdentifier.hasPrefix($0) }) {
+                return true
+            }
+            let lower = bundleIdentifier.lowercased()
+            if workerBundleSuffixes.contains(where: { lower.hasSuffix($0) }) {
+                return true
+            }
+        }
+        if workerNameSuffixes.contains(where: { appName.hasSuffix($0) }) {
+            return true
+        }
+        return false
+    }
+}
+
+/// Race-free merger for combining slow full AX scans with instantaneous per-PID launches and exits.
+public enum StatusDiscoveryMerger {
+    /// Replaces entries belonging to `pid` in `existing` with `newEntries` while keeping order stable.
+    public static func replaceEntries(
+        in existing: [StatusEntry],
+        forPID pid: Int32,
+        with newEntries: [StatusEntry]
+    ) -> [StatusEntry] {
+        var result = existing.filter { $0.pid != pid }
+        result.append(contentsOf: newEntries)
+        return result
+    }
+
+    /// Removes all entries owned by any terminated PID.
+    public static func removeEntries(
+        in existing: [StatusEntry],
+        forPIDs terminatedPIDs: Set<Int32>
+    ) -> [StatusEntry] {
+        guard !terminatedPIDs.isEmpty else { return existing }
+        return existing.filter { !terminatedPIDs.contains($0.pid) }
+    }
+
+    /// Merges a completed full scan (`scanned`) into `current` without resurrecting dead PIDs
+    /// or clobbering entries discovered incrementally after `scanStartGeneration`.
+    public static func mergeFullScan(
+        scanned: [StatusEntry],
+        current: [StatusEntry],
+        livePIDs: Set<Int32>,
+        incrementalGenerations: [Int32: UInt64],
+        scanStartGeneration: UInt64
+    ) -> [StatusEntry] {
+        var merged = scanned.filter { livePIDs.contains($0.pid) }
+        let scannedPIDs = Set(merged.map(\.pid))
+        for entry in current {
+            guard livePIDs.contains(entry.pid),
+                  !scannedPIDs.contains(entry.pid),
+                  let commitGen = incrementalGenerations[entry.pid],
+                  commitGen > scanStartGeneration
+            else { continue }
+            merged.append(entry)
+        }
+        return merged
+    }
 }

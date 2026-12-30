@@ -398,6 +398,198 @@ struct NotchIslandSpecsRunner {
               (try? HookConfigEditor.setCodexHookInstalled(true, in: malformedConfig, cliPath: cliPath)) == nil
               && (try? HookConfigEditor.setCodexHookInstalled(true, in: Data(#"{"hooks":[]}"#.utf8), cliPath: cliPath)) == nil)
 
+        // Coexisting multi-bubble stack ordering and overflow folding specs
+        let agyCompleted = TaskRecord(
+            id: "agy:1", source: .antigravity, title: "notch-island", detail: "已完成",
+            status: .completed, startedAt: taskTime, updatedAt: taskTime.addingTimeInterval(10),
+            finishedAt: taskTime.addingTimeInterval(10)
+        )
+        let codexAttention = TaskRecord(
+            id: "codex:1", source: .codex, title: "codex-task", detail: "等待确认",
+            status: .needsAttention, startedAt: taskTime, updatedAt: taskTime.addingTimeInterval(5)
+        )
+        let terminalFailed = TaskRecord(
+            id: "term:1", source: .terminal, title: "build", detail: "失败",
+            status: .failed, startedAt: taskTime, updatedAt: taskTime.addingTimeInterval(8),
+            finishedAt: taskTime.addingTimeInterval(8)
+        )
+        let wechatUnread = UnreadAppBubbleItem(
+            entryID: alpha.id, dedupKey: "/Applications/WeChat.app", appName: "微信",
+            badge: .count(2), updatedAt: taskTime.addingTimeInterval(20)
+        )
+        let feishuUnread = UnreadAppBubbleItem(
+            entryID: bravo.id, dedupKey: "/Applications/Lark.app", appName: "飞书",
+            badge: .count(5), updatedAt: taskTime.addingTimeInterval(15)
+        )
+        let mailUnread = UnreadAppBubbleItem(
+            entryID: charlie.id, dedupKey: "/System/Applications/Mail.app", appName: "邮件",
+            badge: .dot, updatedAt: taskTime.addingTimeInterval(12)
+        )
+
+        let agyThenWechat = BubbleStackSnapshot(items: [.task(agyCompleted), .unread(wechatUnread)])
+        check("Newer unread message rises to front of stack while coexisting with completed AI task",
+              agyThenWechat.isStackable && agyThenWechat.hiddenStackCount == 1
+              && agyThenWechat.items.map(\.id) == ["unread:/Applications/WeChat.app", "task:agy:1"])
+
+        let mixedOverflow = BubbleStackSnapshot(items: [
+            .task(agyCompleted), .unread(mailUnread), .unread(wechatUnread),
+            .task(terminalFailed), .unread(feishuUnread), .task(codexAttention)
+        ])
+        check("Stack ranks attention > failed > newest routine notifications and folds overflow past 4",
+              mixedOverflow.visibleItems.map(\.id) == [
+                  "task:codex:1", "task:term:1",
+                  "unread:/Applications/WeChat.app", "unread:/Applications/Lark.app"
+              ]
+              && mixedOverflow.overflowItems.map(\.id) == [
+                  "unread:/System/Applications/Mail.app", "task:agy:1"
+              ]
+              && mixedOverflow.hiddenStackCount == 5)
+
+        var multiTaskStore = TaskStoreState()
+        multiTaskStore.apply(
+            TaskEventPayload(id: "agy:1", source: .antigravity, status: .completed, timestamp: taskTime),
+            enabledSources: [.antigravity, .codex]
+        )
+        multiTaskStore.apply(
+            TaskEventPayload(id: "codex:1", source: .codex, status: .needsAttention, timestamp: taskTime.addingTimeInterval(1)),
+            enabledSources: [.antigravity, .codex]
+        )
+        multiTaskStore.apply(
+            TaskEventPayload(id: "agy:2", source: .antigravity, status: .running, timestamp: taskTime.addingTimeInterval(2)),
+            enabledSources: [.antigravity, .codex]
+        )
+        check("actionableBubbleTasks returns every non-running non-dismissed task in priority order",
+              multiTaskStore.actionableBubbleTasks(at: taskTime.addingTimeInterval(3)).map(\.id) == ["codex:1", "agy:1"])
+
+        // Cropped task bubble title formatting & resolved title update specs
+        let longCJKTask = TaskRecord(
+            id: "agy:long", source: .antigravity, title: "灵动岛标签页切换失灵分析", detail: "已完成",
+            status: .completed, startedAt: taskTime, updatedAt: taskTime
+        )
+        check("CJK task titles crop compactly with source prefix",
+              longCJKTask.compactBubbleText == "AGY·灵动岛标签页…")
+        let compositeTitleTask = TaskRecord(
+            id: "agy:comp", source: .antigravity, title: "notch-island · 优化通知气泡体验", detail: "已完成",
+            status: .completed, startedAt: taskTime, updatedAt: taskTime
+        )
+        check("Composite folder-prompt titles surface the prompt segment in bubbles",
+              compositeTitleTask.compactBubbleText == "AGY·优化通知气泡…")
+        let genericFallbackTask = TaskRecord(
+            id: "agy:fallback", source: .antigravity, title: "Antigravity 对话", detail: "已完成",
+            status: .completed, startedAt: taskTime, updatedAt: taskTime
+        )
+        check("Generic fallback titles retain compact status label",
+              genericFallbackTask.compactBubbleText == "AGY 完成")
+        check("updateResolvedTitle updates task title cleanly for sidebar enrichment",
+              multiTaskStore.updateResolvedTitle(for: "agy:1", title: "灵动岛标签页切换失灵分析")
+              && multiTaskStore.tasks.first(where: { $0.id == "agy:1" })?.title == "灵动岛标签页切换失灵分析")
+
+        // Unread bubble dismissal watermark (temporary dismiss without swallowing new messages)
+        var unreadDismiss = UnreadBubbleDismissalTracker()
+        let wxKey = "/Applications/WeChat.app"
+        unreadDismiss.dismiss(key: wxKey, badge: .count(3))
+        check("Dismissed unread app stays hidden while count is unchanged",
+              unreadDismiss.isDismissed(key: wxKey, currentBadge: .count(3)))
+        check("Unchanged poll does not re-surface dismissed app",
+              unreadDismiss.reconcile(liveBadges: [wxKey: .count(3)]).isEmpty
+              && unreadDismiss.isDismissed(key: wxKey, currentBadge: .count(3)))
+        check("Decreasing unread count ratchets watermark downward while staying hidden",
+              unreadDismiss.reconcile(liveBadges: [wxKey: .count(1)]).isEmpty
+              && unreadDismiss.isDismissed(key: wxKey, currentBadge: .count(1)))
+        check("New message after partial read (3 -> 1 -> 2) immediately re-surfaces bubble",
+              unreadDismiss.reconcile(liveBadges: [wxKey: .count(2)]) == [wxKey]
+              && !unreadDismiss.isDismissed(key: wxKey, currentBadge: .count(2)))
+        unreadDismiss.dismiss(key: wxKey, badge: .dot)
+        check("Dismissed dot stays hidden on dot and re-surfaces when upgraded to count",
+              unreadDismiss.isDismissed(key: wxKey, currentBadge: .dot)
+              && unreadDismiss.reconcile(liveBadges: [wxKey: .count(1)]) == [wxKey]
+              && !unreadDismiss.isDismissed(key: wxKey, currentBadge: .count(1)))
+        unreadDismiss.dismiss(key: wxKey, badge: .count(2))
+        check("Clearing all unread messages resets baseline so next dot surfaces",
+              unreadDismiss.reconcile(liveBadges: [:]).isEmpty
+              && !unreadDismiss.isDismissed(key: wxKey, currentBadge: .dot))
+
+        // Built-in system monitor models, formatting, heat thresholds & state persistence
+        check("Compact network rate formatter scales K/M/G cleanly without jitter",
+              SystemMonitorSnapshot.formatCompactRate(0) == "0K"
+              && SystemMonitorSnapshot.formatCompactRate(500) == "0K"
+              && SystemMonitorSnapshot.formatCompactRate(420_000) == "420K"
+              && SystemMonitorSnapshot.formatCompactRate(2_400_000) == "2.4M"
+              && SystemMonitorSnapshot.formatCompactRate(34_200_000) == "34M"
+              && SystemMonitorSnapshot.formatCompactRate(1_250_000_000) == "1.2G")
+
+        let calmSnap = SystemMonitorSnapshot(cpuPercent: 22, temperatureCelsius: 48, memoryPercent: 60, diskPercent: 70)
+        let warmTempSnap = SystemMonitorSnapshot(cpuPercent: 25, temperatureCelsius: 86, memoryPercent: 89, diskPercent: 89)
+        let criticalSnap = SystemMonitorSnapshot(cpuPercent: 90, temperatureCelsius: 91, memoryPercent: 90, diskPercent: 90)
+        check("Overall heat respects enabled metrics and only enters critical red at 90%+",
+              calmSnap.overallHeat(enabledMetrics: SystemMonitorMetric.defaultEnabled) == .calm
+              && warmTempSnap.overallHeat(enabledMetrics: [.cpu]) == .calm
+              && warmTempSnap.overallHeat(enabledMetrics: [.cpu, .memory, .disk, .temperature]) == .warm
+              && criticalSnap.overallHeat(enabledMetrics: [.cpu]) == .critical
+              && criticalSnap.overallHeat(enabledMetrics: [.memory]) == .critical
+              && criticalSnap.overallHeat(enabledMetrics: [.disk]) == .critical
+              && criticalSnap.overallHeat(enabledMetrics: [.temperature]) == .critical)
+
+        check("Percentage color gradient stays calm below 50% and steps cleanly every 5% with red starting at 90%",
+              SystemMonitorSnapshot.percentColorStep(for: 0) == 0
+              && SystemMonitorSnapshot.percentColorStep(for: 49.9) == 0
+              && SystemMonitorSnapshot.percentColorStep(for: 50.0) == 1
+              && SystemMonitorSnapshot.percentColorStep(for: 55.0) == 2
+              && SystemMonitorSnapshot.percentColorStep(for: 70.0) == 5
+              && SystemMonitorSnapshot.percentColorStep(for: 85.0) == 8
+              && SystemMonitorSnapshot.percentColorStep(for: 89.9) == 8
+              && SystemMonitorSnapshot.percentColorStep(for: 90.0) == 9
+              && SystemMonitorSnapshot.percentColorStep(for: 95.0) == 10
+              && SystemMonitorSnapshot.temperatureColorStep(for: 54.0) == 0
+              && SystemMonitorSnapshot.temperatureColorStep(for: 90.0) == 9)
+
+        let rightRoomy = SystemMonitorSpaceStatus.evaluate(
+            placement: .rightOfNotch,
+            screenMinX: 0, screenMaxX: 1512, notchMinX: 663, notchMaxX: 848,
+            capsuleWidth: 190, leftOccupiedRightEdge: nil, rightOccupiedLeftEdge: 1249
+        )
+        let rightCrowded = SystemMonitorSpaceStatus.evaluate(
+            placement: .rightOfNotch,
+            screenMinX: 0, screenMaxX: 1512, notchMinX: 663, notchMaxX: 848,
+            capsuleWidth: 190, leftOccupiedRightEdge: nil, rightOccupiedLeftEdge: 1000
+        )
+        let leftCrowded = SystemMonitorSpaceStatus.evaluate(
+            placement: .leftOfNotch,
+            screenMinX: 0, screenMaxX: 1512, notchMinX: 663, notchMaxX: 848,
+            capsuleWidth: 190, leftOccupiedRightEdge: 520, rightOccupiedLeftEdge: nil
+        )
+        check("System monitor placement space check gates crowded sides with exact width explanation",
+              rightRoomy.fits && rightRoomy.availableWidth == 385
+              && !rightCrowded.fits && rightCrowded.availableWidth == 136
+              && rightCrowded.refusalMessage.contains("136pt") && rightCrowded.refusalMessage.contains("190pt")
+              && !leftCrowded.fits && leftCrowded.availableWidth == 127)
+
+        var expireStore = TaskStoreState()
+        let tBase = Date(timeIntervalSince1970: 5_000)
+        expireStore.apply(
+            TaskEventPayload(id: "agy:live-chat", source: .antigravity, status: .completed, title: "当前对话", timestamp: tBase),
+            enabledSources: [.antigravity]
+        )
+        let flashDeadline = tBase.addingTimeInterval(2.5)
+        check("Active-session arrival sets transient 2.5s bubble flash that auto-dismisses on schedule",
+              expireStore.hasPersistentActionableBubble(for: .antigravity, at: tBase)
+              && expireStore.setBubbleExpiration(flashDeadline, for: "agy:live-chat")
+              && !expireStore.hasPersistentActionableBubble(for: .antigravity, at: tBase)
+              && expireStore.nextBubbleExpirationDate(after: tBase) == flashDeadline
+              && expireStore.actionableBubbleTasks(at: tBase.addingTimeInterval(1.0)).count == 1
+              && expireStore.actionableBubbleTasks(at: flashDeadline).isEmpty)
+
+        var monitorState = NotchIslandState()
+        check("Legacy state defaults system monitor to left of notch with all 5 metrics",
+              decodedOldState?.systemMonitorPlacement == .leftOfNotch
+              && decodedOldState?.enabledSystemMonitorMetrics == SystemMonitorMetric.defaultEnabled
+              && monitorState.systemMonitorPlacement == .leftOfNotch)
+        for metric in [SystemMonitorMetric.temperature, .memory, .disk, .network, .cpu] {
+            monitorState.toggleSystemMonitorMetric(metric)
+        }
+        check("Toggling metrics preserves at least one active metric",
+              monitorState.enabledSystemMonitorMetrics == [.cpu])
+
         print("NotchIslandSpecs: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

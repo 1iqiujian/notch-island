@@ -13,6 +13,15 @@ final class SystemHUDService: SystemHUDIntercepting {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var generation = 0
+    private var consumedKeyCodes: Set<Int> = []
+
+    private var defaultDeviceListener: AudioObjectPropertyListenerBlock?
+    private var observedAudioDevice: AudioDeviceID = kAudioObjectUnknown
+    private var observedDeviceProperties: [AudioObjectPropertyAddress] = []
+    private var devicePropertyListener: AudioObjectPropertyListenerBlock?
+    private var lastObservedVolume: Float?
+    private var lastObservedMute: Bool?
+    private var suppressAudioObserverUntil: ContinuousClock.Instant?
 
     func startIfPossible() -> Bool {
         if isRunning { return true }
@@ -32,11 +41,14 @@ final class SystemHUDService: SystemHUDIntercepting {
         runLoopSource = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
+        startAudioPropertyObservers()
         return true
     }
 
     func stop() {
         generation += 1
+        consumedKeyCodes.removeAll()
+        stopAudioPropertyObservers()
         if let eventTap {
             CGEvent.tapEnable(tap: eventTap, enable: false)
         }
@@ -51,7 +63,9 @@ final class SystemHUDService: SystemHUDIntercepting {
     }
 
     func toggleVolumeMute() -> HUDEvent? {
-        Self.changeVolume(by: nil)
+        guard let event = Self.changeVolume(by: nil) else { return nil }
+        recordLocalVolumeWrite(volume: Float(event.value), isMuted: event.isMuted)
+        return event
     }
 
     isolated deinit {
@@ -71,13 +85,25 @@ final class SystemHUDService: SystemHUDIntercepting {
             }
             return unchanged
         }
-        guard type.rawValue == 14, let key = NSEvent(cgEvent: event), key.subtype.rawValue == 8,
-              (key.data1 & 0xFF00) >> 8 == 0x0A
-        else { return unchanged }
+        guard type.rawValue == 14, let key = NSEvent(cgEvent: event), key.subtype.rawValue == 8 else {
+            return unchanged
+        }
+        let keyState = (key.data1 & 0xFF00) >> 8
         let code = (key.data1 >> 16) & 0xFFFF
-        let fine = key.modifierFlags.contains([.option, .shift])
-        let consumed = MainActor.assumeIsolated { service.handleKeyDown(code, fineStep: fine) }
-        return consumed ? nil : unchanged
+        if keyState == 0x0A {
+            let fine = key.modifierFlags.contains([.option, .shift])
+            let consumed = MainActor.assumeIsolated { service.handleKeyDown(code, fineStep: fine) }
+            return consumed ? nil : unchanged
+        }
+        if keyState == 0x0B {
+            let consumedUp = MainActor.assumeIsolated { service.consumeMatchingKeyUp(code) }
+            return consumedUp ? nil : unchanged
+        }
+        return unchanged
+    }
+
+    private func consumeMatchingKeyUp(_ code: Int) -> Bool {
+        consumedKeyCodes.remove(code) != nil
     }
 
     private func handleKeyDown(_ code: Int, fineStep: Bool) -> Bool {
@@ -94,6 +120,10 @@ final class SystemHUDService: SystemHUDIntercepting {
         default: hud = nil
         }
         guard let hud else { return false }
+        consumedKeyCodes.insert(code)
+        if hud.kind == .volume {
+            recordLocalVolumeWrite(volume: Float(hud.value), isMuted: hud.isMuted)
+        }
         let currentGeneration = generation
         Task { @MainActor [weak self] in
             guard let self, generation == currentGeneration, isRunning else { return }
@@ -102,39 +132,293 @@ final class SystemHUDService: SystemHUDIntercepting {
         return true
     }
 
-    private static func changeVolume(by step: Float?) -> HUDEvent? {
+    // MARK: - CoreAudio External Volume/Mute Observation
+
+    private func recordLocalVolumeWrite(volume: Float, isMuted: Bool) {
+        lastObservedVolume = volume
+        lastObservedMute = isMuted
+        suppressAudioObserverUntil = ContinuousClock.now + .milliseconds(280)
+    }
+
+    private func startAudioPropertyObservers() {
+        guard defaultDeviceListener == nil else { return }
+        var defaultAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                self?.reattachActiveOutputDeviceListeners()
+            }
+        }
+        if AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultAddr,
+            DispatchQueue.main,
+            block
+        ) == noErr {
+            defaultDeviceListener = block
+        }
+        reattachActiveOutputDeviceListeners()
+    }
+
+    private func stopAudioPropertyObservers() {
+        detachActiveOutputDeviceListeners()
+        if let defaultDeviceListener {
+            var defaultAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &defaultAddr,
+                DispatchQueue.main,
+                defaultDeviceListener
+            )
+            self.defaultDeviceListener = nil
+        }
+        lastObservedVolume = nil
+        lastObservedMute = nil
+        suppressAudioObserverUntil = nil
+    }
+
+    private func detachActiveOutputDeviceListeners() {
+        if observedAudioDevice != kAudioObjectUnknown, let listener = devicePropertyListener {
+            for var addr in observedDeviceProperties {
+                _ = AudioObjectRemovePropertyListenerBlock(observedAudioDevice, &addr, DispatchQueue.main, listener)
+            }
+        }
+        observedAudioDevice = kAudioObjectUnknown
+        observedDeviceProperties.removeAll()
+        devicePropertyListener = nil
+    }
+
+    private func reattachActiveOutputDeviceListeners() {
+        detachActiveOutputDeviceListeners()
+        guard let device = Self.defaultOutputDeviceID() else {
+            lastObservedVolume = nil
+            lastObservedMute = nil
+            return
+        }
+
+        // Snapshot baseline for the newly active output device without emitting a spurious HUD.
+        lastObservedVolume = Self.readOutputVolume(device: device)
+        lastObservedMute = Self.readOutputMute(device: device)
+
+        let candidates: [AudioObjectPropertyAddress] = [
+            AudioObjectPropertyAddress(
+                mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: 1
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: 2
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: 1
+            )
+        ]
+
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                self?.handleExternalAudioPropertyChanged()
+            }
+        }
+        var registered: [AudioObjectPropertyAddress] = []
+        for var addr in candidates {
+            guard AudioObjectHasProperty(device, &addr) else { continue }
+            if AudioObjectAddPropertyListenerBlock(device, &addr, DispatchQueue.main, listener) == noErr {
+                registered.append(addr)
+            }
+        }
+        if !registered.isEmpty {
+            observedAudioDevice = device
+            observedDeviceProperties = registered
+            devicePropertyListener = listener
+        }
+    }
+
+    private func handleExternalAudioPropertyChanged() {
+        guard isRunning else { return }
+        guard let device = Self.defaultOutputDeviceID(),
+              let volume = Self.readOutputVolume(device: device),
+              volume.isFinite
+        else { return }
+        let isMuted = Self.readOutputMute(device: device) ?? false
+
+        if let suppressUntil = suppressAudioObserverUntil, ContinuousClock.now < suppressUntil {
+            lastObservedVolume = volume
+            lastObservedMute = isMuted
+            return
+        }
+
+        let volumeChanged = lastObservedVolume.map { abs($0 - volume) >= 0.004 } ?? false
+        let muteChanged = lastObservedMute.map { $0 != isMuted } ?? false
+        lastObservedVolume = volume
+        lastObservedMute = isMuted
+
+        guard volumeChanged || muteChanged else { return }
+        let event = HUDEvent(kind: .volume, value: Double(volume), isMuted: isMuted)
+        let currentGeneration = generation
+        Task { @MainActor [weak self] in
+            guard let self, generation == currentGeneration, isRunning else { return }
+            onHUDEvent?(event)
+        }
+    }
+
+    // MARK: - CoreAudio Read/Write Helpers
+
+    private static func defaultOutputDeviceID() -> AudioDeviceID? {
         let output = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
         )
         guard let device = readProperty(AudioObjectID(kAudioObjectSystemObject), output, initial: AudioDeviceID(0)),
               device != kAudioObjectUnknown
         else { return nil }
-        let volumeProperty = AudioObjectPropertyAddress(
+        return device
+    }
+
+    private static func readOutputVolume(device: AudioDeviceID) -> Float? {
+        let virtualMain = AudioObjectPropertyAddress(
             mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-            mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
         )
-        let muteProperty = AudioObjectPropertyAddress(
+        if let v = readProperty(device, virtualMain, initial: Float32(0)), v.isFinite {
+            return v
+        }
+        let mainScalar = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if let v = readProperty(device, mainScalar, initial: Float32(0)), v.isFinite {
+            return v
+        }
+        let channels: [Float] = ([1, 2] as [AudioObjectPropertyElement]).compactMap { elem in
+            let addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: elem
+            )
+            guard let v = readProperty(device, addr, initial: Float32(0)), v.isFinite else { return nil }
+            return v
+        }
+        guard !channels.isEmpty else { return nil }
+        return channels.reduce(0, +) / Float(channels.count)
+    }
+
+    private static func writeOutputVolume(device: AudioDeviceID, value: Float) -> Bool {
+        let virtualMain = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if writeProperty(device, virtualMain, value: Float32(value)) {
+            return true
+        }
+        let mainScalar = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if writeProperty(device, mainScalar, value: Float32(value)) {
+            return true
+        }
+        var wroteAny = false
+        for elem: UInt32 in [1, 2] {
+            let addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: elem
+            )
+            if writeProperty(device, addr, value: Float32(value)) {
+                wroteAny = true
+            }
+        }
+        return wroteAny
+    }
+
+    private static func readOutputMute(device: AudioDeviceID) -> Bool? {
+        for elem: UInt32 in [kAudioObjectPropertyElementMain, 1] {
+            let addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: elem
+            )
+            if let value = readProperty(device, addr, initial: UInt32(0)) {
+                return value != 0
+            }
+        }
+        return nil
+    }
+
+    private static func writeOutputMute(device: AudioDeviceID, muted: Bool) -> Bool {
+        let raw: UInt32 = muted ? 1 : 0
+        let mainAddr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,
-            mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
         )
-        guard let volume = readProperty(device, volumeProperty, initial: Float32(0)),
+        if writeProperty(device, mainAddr, value: raw) {
+            return true
+        }
+        var wroteAny = false
+        for elem: UInt32 in [1, 2] {
+            let addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: elem
+            )
+            if writeProperty(device, addr, value: raw) {
+                wroteAny = true
+            }
+        }
+        return wroteAny
+    }
+
+    private static func changeVolume(by step: Float?) -> HUDEvent? {
+        guard let device = defaultOutputDeviceID(),
+              let volume = readOutputVolume(device: device),
               volume.isFinite
         else { return nil }
-        let mute = readProperty(device, muteProperty, initial: UInt32(0))
+        let isMuted = readOutputMute(device: device) ?? false
+
         if let step {
             let next = min(max(volume + step, 0), 1)
-            guard writeProperty(device, volumeProperty, value: next) else { return nil }
-            if let mute, mute != 0, !writeProperty(device, muteProperty, value: UInt32(0)) {
-                _ = writeProperty(device, volumeProperty, value: volume)
-                return nil
+            guard writeOutputVolume(device: device, value: next) else { return nil }
+            if isMuted {
+                _ = writeOutputMute(device: device, muted: false)
             }
-            return HUDEvent(kind: .volume, value: Double(next))
+            return HUDEvent(kind: .volume, value: Double(next), isMuted: false)
         }
-        guard let mute, writeProperty(device, muteProperty, value: UInt32(mute == 0 ? 1 : 0)) else {
-            return nil
-        }
-        return HUDEvent(kind: .volume, value: Double(volume), isMuted: mute == 0)
+
+        let targetMuted = !isMuted
+        guard writeOutputMute(device: device, muted: targetMuted) else { return nil }
+        return HUDEvent(kind: .volume, value: Double(volume), isMuted: targetMuted)
     }
 
     private static func readProperty<Value>(

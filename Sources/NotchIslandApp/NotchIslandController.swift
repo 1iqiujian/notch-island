@@ -28,9 +28,38 @@ final class NotchIslandController {
     private(set) var hookInstallStatus: [TaskSource: Bool] = [:]
     private(set) var hookActionFeedback: String?
     private(set) var didCopyTerminalSnippet = false
-    private(set) var isHoveringTaskBubble = false
-    private(set) var isHoveringTaskBubbleClose = false
+    private(set) var isBubbleStackExpanded = false
+    private(set) var systemMonitorSnapshot = SystemMonitorSnapshot()
+    private(set) var isSystemMonitorDetailOpen = false
+    private(set) var systemMonitorPlacementFeedback: String?
+    private(set) var systemMonitorFloatingNotice: String?
     private(set) var taskNow = Date()
+
+    struct SystemMonitorSettingsNotice: Equatable {
+        let message: String
+        let showOrganizeRightBar: Bool
+        let showSwitchLeft: Bool
+    }
+
+    var systemMonitorSettingsNotice: SystemMonitorSettingsNotice? {
+        if let feedback = systemMonitorPlacementFeedback {
+            return SystemMonitorSettingsNotice(
+                message: feedback,
+                showOrganizeRightBar: feedback.contains("右侧"),
+                showSwitchLeft: false
+            )
+        }
+        guard state.systemMonitorPlacement.isEnabled else { return nil }
+        let currentStatus = systemMonitorSpaceStatus(for: state.systemMonitorPlacement)
+        guard !currentStatus.fits else { return nil }
+        let isRight = state.systemMonitorPlacement == .rightOfNotch
+        let leftFits = isRight && systemMonitorSpaceStatus(for: .leftOfNotch).fits
+        return SystemMonitorSettingsNotice(
+            message: currentStatus.compactSuppressedMessage,
+            showOrganizeRightBar: isRight,
+            showSwitchLeft: leftFits
+        )
+    }
 
     // MARK: - Derived Properties
 
@@ -121,25 +150,76 @@ final class NotchIslandController {
         )
     }
 
-    /// Active key-node AI/terminal task bubble (`needs_attention > failed > recently completed`; `.running` stays silent).
+    /// All active coexisting notifications (AI/terminal tasks + hidden-app unread badges),
+    /// ordered with urgent tasks first and newest arrivals rising to the front of the stack.
+    var activeNotificationSnapshot: BubbleStackSnapshot {
+        var items: [BubbleNotificationItem] = taskStore
+            .actionableBubbleTasks(at: Date())
+            .map { .task($0) }
+
+        for pair in unreadApps {
+            let dedupKey = Self.unreadDedupKey(for: pair.entry)
+            guard !unreadDismissalTracker.isDismissed(key: dedupKey, currentBadge: pair.badge) else { continue }
+            let updatedAt = unreadNotificationTracker[dedupKey]?.updatedAt ?? .distantPast
+            items.append(.unread(UnreadAppBubbleItem(
+                entryID: pair.entry.id,
+                dedupKey: dedupKey,
+                appName: pair.entry.appName,
+                badge: pair.badge,
+                updatedAt: updatedAt
+            )))
+        }
+
+        return BubbleStackSnapshot(items: items)
+    }
+
+    /// Active key-node AI/terminal task summary (retained for quick lookup).
     var activeTaskBubble: TaskBubbleSummary? {
         taskStore.activeBubbleSummary(at: Date())
     }
 
-    /// Active liquid bubble budding off the right edge of the physical notch
-    /// (System HUD > Key-node AI Task > Hidden-app Unread Badge).
+    /// Active liquid bubble state beneath the physical notch:
+    /// - Transient 1.65s system HUD temporarily replaces notifications, then restores them cleanly.
+    /// - Otherwise, coexisting tasks and hidden-app unread notifications share a single stackable bubble row.
     var activeBuddingBubble: BuddingBubble? {
         guard !islandState.isExpanded else { return nil }
         if let hud = activeHUDEvent {
             return .hud(hud)
         }
-        if let taskBubble = activeTaskBubble {
-            return .task(taskBubble)
+        let snapshot = activeNotificationSnapshot
+        guard !snapshot.isEmpty else { return nil }
+        return .notifications(snapshot)
+    }
+
+    private static func unreadDedupKey(for entry: StatusEntry) -> String {
+        entry.appBundlePath ?? entry.bundleIdentifier ?? entry.id.rawValue
+    }
+
+    private func updateUnreadNotificationTracker(now: Date = Date()) {
+        var activeKeys: Set<String> = []
+        var liveBadgesByKey: [String: NotificationBadge] = [:]
+        for pair in unreadApps {
+            let key = Self.unreadDedupKey(for: pair.entry)
+            activeKeys.insert(key)
+            liveBadgesByKey[key] = pair.badge
         }
-        if let unread = unreadSummary {
-            return .unread(unread)
+        let resurfacedKeys = unreadDismissalTracker.reconcile(liveBadges: liveBadgesByKey)
+
+        for pair in unreadApps {
+            let key = Self.unreadDedupKey(for: pair.entry)
+            if let existing = unreadNotificationTracker[key] {
+                let increased = pair.badge.numericValue > existing.badge.numericValue
+                    || (existing.badge == .dot && pair.badge.numericValue > 0)
+                    || resurfacedKeys.contains(key)
+                unreadNotificationTracker[key] = (
+                    badge: pair.badge,
+                    updatedAt: increased ? now : existing.updatedAt
+                )
+            } else {
+                unreadNotificationTracker[key] = (badge: pair.badge, updatedAt: now)
+            }
         }
-        return nil
+        unreadNotificationTracker = unreadNotificationTracker.filter { activeKeys.contains($0.key) }
     }
 
     var isLaunchAtLoginEnabled: Bool {
@@ -162,7 +242,10 @@ final class NotchIslandController {
         switch islandState.activeTab ?? .tray {
         case .tray:
             if isSettingsExpanded {
-                bodyHeight = TrayTabView.preferencesHeight
+                bodyHeight = TrayTabView.preferencesHeight(
+                    showMonitorMetrics: state.systemMonitorPlacement.isEnabled,
+                    showMonitorNotice: systemMonitorSettingsNotice != nil
+                )
             } else if !isAccessibilityTrusted {
                 bodyHeight = 52
             } else if visibleEntries.isEmpty {
@@ -230,12 +313,16 @@ final class NotchIslandController {
     @ObservationIgnored private let fileShelfService: any FileShelfManaging
     @ObservationIgnored private let taskServer: any TaskEventServing
     @ObservationIgnored private let taskHookService: any TaskHookManaging
+    @ObservationIgnored private let taskSessionIntegrations: [TaskSource: any TaskSessionIntegrating]
+    @ObservationIgnored private let systemMonitorService: (any SystemMonitoring)?
     @ObservationIgnored private let loginItemService = LoginItemService()
 
     @ObservationIgnored private weak var islandPanel: NotchIslandPanel?
+    @ObservationIgnored private weak var systemMonitorPanel: SystemMonitorPanel?
     @ObservationIgnored private var permissionWindow: PermissionOnboardingWindow?
 
     private var cachedSeparatorRightX: Double?
+    private var cachedVisibleRightBarLeftEdge: Double?
     @ObservationIgnored private var isSystemAsleep = false
     @ObservationIgnored private var discoveredEntries: [StatusEntry] = []
     @ObservationIgnored private var discoveryTask: Task<Void, Never>?
@@ -255,6 +342,18 @@ final class NotchIslandController {
     @ObservationIgnored private var lastTriggeredEntryPID: pid_t?
     @ObservationIgnored private var ignoreOutsideClickUntil: ContinuousClock.Instant?
     @ObservationIgnored private var mirroredMenu: NSMenu?
+    @ObservationIgnored private var unreadNotificationTracker: [String: (badge: NotificationBadge, updatedAt: Date)] = [:]
+    @ObservationIgnored private var unreadDismissalTracker = UnreadBubbleDismissalTracker()
+    @ObservationIgnored private var titleResolutionTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var arrivalSessionTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var pendingArrivalSessionChecks: Set<String> = []
+    @ObservationIgnored private var activeSessionWatchTask: Task<Void, Never>?
+    @ObservationIgnored private var activatedBadgeFollowUpTask: Task<Void, Never>?
+    @ObservationIgnored private var monitorFeedbackDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var monitorFloatingNoticeDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var sessionFocusTask: Task<Void, Never>?
+    @ObservationIgnored private var menuBarEdgeTask: Task<Void, Never>?
+    @ObservationIgnored private var foregroundLeftMenuRightEdge: Double?
     @ObservationIgnored private var isShelfDragOutActive = false
     @ObservationIgnored private var isTerminating = false
 
@@ -263,9 +362,15 @@ final class NotchIslandController {
         onActivate: { [weak self] in
             self?.refreshActiveDisplayAndFullscreen()
             self?.refreshBadgesAsync()
+            self?.scheduleActivatedAppBadgeFollowUpIfNeeded()
+            self?.refreshForegroundMenuBarEdgeAsync()
+            self?.reconcileActiveSessionTaskBubblesAsync()
+            self?.updateActiveSessionWatcherIfNeeded()
         },
         onSpaceChange: { [weak self] in
             self?.refreshActiveDisplayAndFullscreen()
+            self?.refreshForegroundMenuBarEdgeAsync()
+            self?.reconcileActiveSessionTaskBubblesAsync()
         },
         onSleepStateChange: { [weak self] asleep in
             self?.handleSleepStateChange(asleep)
@@ -282,7 +387,9 @@ final class NotchIslandController {
         hudService: any SystemHUDIntercepting,
         fileShelfService: any FileShelfManaging,
         taskServer: any TaskEventServing,
-        taskHookService: any TaskHookManaging
+        taskHookService: any TaskHookManaging,
+        taskSessionIntegrations: [any TaskSessionIntegrating] = [],
+        systemMonitorService: (any SystemMonitoring)? = nil
     ) {
         self.statusService = statusService
         self.persistence = persistence
@@ -292,6 +399,10 @@ final class NotchIslandController {
         self.fileShelfService = fileShelfService
         self.taskServer = taskServer
         self.taskHookService = taskHookService
+        self.taskSessionIntegrations = Dictionary(
+            uniqueKeysWithValues: taskSessionIntegrations.map { ($0.source, $0) }
+        )
+        self.systemMonitorService = systemMonitorService
 
         let loadedState = persistence.load()
         self.state = loadedState
@@ -318,10 +429,14 @@ final class NotchIslandController {
         hudService.onHUDEvent = { [weak self] event in self?.presentHUDEvent(event) }
         fileShelfService.onAutoCapturedFile = { [weak self] url in self?.handleAutoCapturedScreenshot(url) }
         taskServer.onTaskEvent = { [weak self] payload in self?.handleIncomingTaskEvent(payload) }
+        systemMonitorService?.onSnapshot = { [weak self] snapshot in
+            self?.handleSystemMonitorSnapshot(snapshot)
+        }
     }
 
-    func connect(islandPanel: NotchIslandPanel) {
+    func connect(islandPanel: NotchIslandPanel, systemMonitorPanel: SystemMonitorPanel? = nil) {
         self.islandPanel = islandPanel
+        self.systemMonitorPanel = systemMonitorPanel
         syncWindows()
     }
 
@@ -333,12 +448,15 @@ final class NotchIslandController {
             self.refreshSeparatorBoundaryCache()
             if self.cachedSeparatorRightX != previousBoundary {
                 self.refreshBadgesAsync()
+                self.syncSystemMonitorWindow()
             }
         }
         refreshHookInstallStatus()
         taskServer.start()
         refreshEntriesAsync()
         startBadgeMonitor()
+        syncSystemMonitorService()
+        refreshForegroundMenuBarEdgeAsync()
         refreshActiveDisplayAndFullscreen(forceSync: true)
         fileShelfService.setAutoCaptureScreenshots(state.autoCaptureScreenshots)
         if !isAccessibilityTrusted {
@@ -348,6 +466,7 @@ final class NotchIslandController {
 
     func handleScreenParametersChanged() {
         refreshSeparatorBoundaryCache()
+        refreshForegroundMenuBarEdgeAsync()
         refreshActiveDisplayAndFullscreen(forceSync: true)
         refreshEntriesAsync()
     }
@@ -359,6 +478,9 @@ final class NotchIslandController {
         hudService.stop()
         fileShelfService.stop()
         taskServer.stop()
+        systemMonitorService?.stop()
+        systemMonitorPanel?.closeDetailPopover()
+        systemMonitorPanel?.closeNoticePopover()
         stopOutsideClickMonitor()
         permissionWindow?.dismissWindow()
         hudDismissTask?.cancel()
@@ -372,6 +494,16 @@ final class NotchIslandController {
         discoveryTask?.cancel()
         badgeMonitorTask?.cancel()
         badgeRefreshTask?.cancel()
+        activatedBadgeFollowUpTask?.cancel()
+        sessionFocusTask?.cancel()
+        menuBarEdgeTask?.cancel()
+        activeSessionWatchTask?.cancel()
+        monitorFeedbackDismissTask?.cancel()
+        monitorFloatingNoticeDismissTask?.cancel()
+        for task in titleResolutionTasks.values { task.cancel() }
+        titleResolutionTasks.removeAll()
+        for task in arrivalSessionTasks.values { task.cancel() }
+        arrivalSessionTasks.removeAll()
 
         let retained = Set(shelfItems.filter(\.isPinned).map(\.id))
         fileShelfService.cleanupEphemeralFiles(except: retained)
@@ -386,6 +518,14 @@ final class NotchIslandController {
         let rightX = separatorService.currentSeparatorFrame().map { Double($0.maxX) }
         if cachedSeparatorRightX != rightX {
             cachedSeparatorRightX = rightX
+        }
+        let screenMaxX = activeDisplay.screenFrame.x + activeDisplay.screenFrame.width
+        let visibleLeft = systemMonitorService?.measureVisibleRightBarLeftEdge(
+            notchMaxX: activeDisplay.notchMaxX,
+            screenMaxX: screenMaxX
+        )
+        if cachedVisibleRightBarLeftEdge != visibleLeft {
+            cachedVisibleRightBarLeftEdge = visibleLeft
         }
     }
 
@@ -567,16 +707,265 @@ final class NotchIslandController {
 
     func syncWindows() {
         guard !isTerminating else { return }
+        let bubble = activeBuddingBubble
+        let canKeepStackExpanded: Bool = if case .notifications(let snapshot) = bubble {
+            snapshot.isStackable
+        } else {
+            false
+        }
+        if isBubbleStackExpanded && !canKeepStackExpanded {
+            isBubbleStackExpanded = false
+            updateOutsideClickMonitor()
+        }
         let showIsland = !isFullscreenHidden || islandState.isExpanded || activeHUDEvent != nil
         islandPanel?.update(
             geometry: activeDisplay,
             state: islandState,
-            bubble: activeBuddingBubble,
+            bubble: bubble,
+            bubbleStackExpanded: isBubbleStackExpanded,
             preferredDrawerWidth: preferredDrawerWidth,
             preferredDrawerHeight: preferredDrawerHeight,
             dragHovering: isDragHoveringNotch,
             visible: showIsland
         )
+        syncSystemMonitorWindow()
+    }
+
+    // MARK: - Built-In System Monitor Capsule
+
+    private func syncSystemMonitorService() {
+        guard let systemMonitorService else { return }
+        if state.systemMonitorPlacement.isEnabled && !isSystemAsleep && !isFullscreenHidden && !isTerminating {
+            systemMonitorService.updateEnabledMetrics(state.enabledSystemMonitorMetrics)
+            systemMonitorService.start(enabledMetrics: state.enabledSystemMonitorMetrics)
+        } else {
+            systemMonitorService.stop()
+            if isSystemMonitorDetailOpen {
+                isSystemMonitorDetailOpen = false
+                updateOutsideClickMonitor()
+            }
+        }
+    }
+
+    private func handleSystemMonitorSnapshot(_ snapshot: SystemMonitorSnapshot) {
+        guard !isTerminating else { return }
+        let prevHasTemp = systemMonitorSnapshot.temperatureCelsius != nil
+        let prevHeat = systemMonitorSnapshot.overallHeat(enabledMetrics: state.enabledSystemMonitorMetrics)
+        systemMonitorSnapshot = snapshot
+
+        let nextHasTemp = snapshot.temperatureCelsius != nil
+        let nextHeat = snapshot.overallHeat(enabledMetrics: state.enabledSystemMonitorMetrics)
+        if prevHasTemp != nextHasTemp || prevHeat != nextHeat {
+            syncSystemMonitorWindow()
+        }
+    }
+
+    private func refreshForegroundMenuBarEdgeAsync() {
+        guard state.systemMonitorPlacement == .leftOfNotch,
+              !isSystemAsleep,
+              !isTerminating,
+              let systemMonitorService
+        else {
+            menuBarEdgeTask?.cancel()
+            menuBarEdgeTask = nil
+            foregroundLeftMenuRightEdge = nil
+            return
+        }
+        let screenMinX = activeDisplay.screenFrame.x
+        let notchMinX = activeDisplay.notchMinX
+        menuBarEdgeTask?.cancel()
+        menuBarEdgeTask = Task(priority: .utility) { [weak self, systemMonitorService] in
+            let edge = await systemMonitorService.measureForegroundMenuBarRightEdge(
+                screenMinX: screenMinX,
+                notchMinX: notchMinX
+            )
+            guard !Task.isCancelled, let self else { return }
+            self.menuBarEdgeTask = nil
+            if self.foregroundLeftMenuRightEdge != edge {
+                self.foregroundLeftMenuRightEdge = edge
+                self.syncSystemMonitorWindow()
+            }
+        }
+    }
+
+    func systemMonitorSpaceStatus(for placement: SystemMonitorPlacement) -> SystemMonitorSpaceStatus {
+        let capsuleWidth = Double(
+            SystemMonitorCapsuleView.preferredWidth(
+                metrics: state.enabledSystemMonitorMetrics,
+                hasTemperatureReading: systemMonitorSnapshot.temperatureCelsius != nil
+            )
+        )
+        let screenMinX = activeDisplay.screenFrame.x
+        let screenMaxX = activeDisplay.screenFrame.x + activeDisplay.screenFrame.width
+
+        var rightOccupied: Double?
+        if placement == .rightOfNotch {
+            if let sep = cachedSeparatorRightX, sep > activeDisplay.notchMinX {
+                rightOccupied = sep
+            }
+            if let liveRight = cachedVisibleRightBarLeftEdge {
+                rightOccupied = rightOccupied.map { min($0, liveRight) } ?? liveRight
+            }
+        }
+
+        return SystemMonitorSpaceStatus.evaluate(
+            placement: placement,
+            screenMinX: screenMinX,
+            screenMaxX: screenMaxX,
+            notchMinX: activeDisplay.notchMinX,
+            notchMaxX: activeDisplay.notchMaxX,
+            capsuleWidth: capsuleWidth,
+            leftOccupiedRightEdge: foregroundLeftMenuRightEdge,
+            rightOccupiedLeftEdge: rightOccupied
+        )
+    }
+
+    private func isSystemMonitorSuppressed() -> Bool {
+        guard state.systemMonitorPlacement.isEnabled else { return true }
+        if isFullscreenHidden || islandState.isExpanded || isDragHoveringNotch {
+            return true
+        }
+        return !systemMonitorSpaceStatus(for: state.systemMonitorPlacement).fits
+    }
+
+    private func syncSystemMonitorWindow() {
+        guard !isTerminating else { return }
+        let suppressed = isSystemMonitorSuppressed()
+        if suppressed && isSystemMonitorDetailOpen {
+            isSystemMonitorDetailOpen = false
+            updateOutsideClickMonitor()
+        }
+        systemMonitorPanel?.update(
+            geometry: activeDisplay,
+            placement: state.systemMonitorPlacement,
+            enabledMetrics: state.enabledSystemMonitorMetrics,
+            snapshot: systemMonitorSnapshot,
+            suppressed: suppressed,
+            detailOpen: isSystemMonitorDetailOpen,
+            hasDetailFeedback: systemMonitorPlacementFeedback != nil,
+            floatingNotice: systemMonitorFloatingNotice
+        )
+    }
+
+    func setSystemMonitorPlacement(_ placement: SystemMonitorPlacement) {
+        if placement == .off {
+            clearSystemMonitorPlacementFeedback()
+            reconcile { $0.systemMonitorPlacement = .off }
+            isSystemMonitorDetailOpen = false
+            updateOutsideClickMonitor()
+            syncSystemMonitorService()
+            syncWindows()
+            return
+        }
+
+        if placement == .rightOfNotch {
+            refreshSeparatorBoundaryCache()
+        }
+        let space = systemMonitorSpaceStatus(for: placement)
+        guard space.fits else {
+            showSystemMonitorPlacementRefusal(space.refusalMessage)
+            return
+        }
+
+        clearSystemMonitorPlacementFeedback()
+        reconcile { $0.systemMonitorPlacement = placement }
+        syncSystemMonitorService()
+        refreshForegroundMenuBarEdgeAsync()
+        syncWindows()
+    }
+
+    private func showSystemMonitorPlacementRefusal(_ message: String) {
+        systemMonitorPlacementFeedback = message
+        monitorFeedbackDismissTask?.cancel()
+        monitorFeedbackDismissTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(5.5))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.systemMonitorPlacementFeedback = nil
+            self.syncWindows()
+        }
+
+        if !isSettingsExpanded && !isSystemMonitorDetailOpen {
+            systemMonitorFloatingNotice = message
+            monitorFloatingNoticeDismissTask?.cancel()
+            monitorFloatingNoticeDismissTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .seconds(4.2))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
+                self.systemMonitorFloatingNotice = nil
+                self.syncSystemMonitorWindow()
+            }
+        }
+        syncWindows()
+    }
+
+    private func clearSystemMonitorPlacementFeedback() {
+        monitorFeedbackDismissTask?.cancel()
+        monitorFeedbackDismissTask = nil
+        monitorFloatingNoticeDismissTask?.cancel()
+        monitorFloatingNoticeDismissTask = nil
+        systemMonitorPlacementFeedback = nil
+        systemMonitorFloatingNotice = nil
+    }
+
+    func dismissSystemMonitorFloatingNotice() {
+        monitorFloatingNoticeDismissTask?.cancel()
+        monitorFloatingNoticeDismissTask = nil
+        if systemMonitorFloatingNotice != nil {
+            systemMonitorFloatingNotice = nil
+            syncSystemMonitorWindow()
+        }
+    }
+
+    func openTrayToOrganizeRightBar() {
+        clearSystemMonitorPlacementFeedback()
+        isSettingsExpanded = false
+        expand(to: .tray)
+    }
+
+    func toggleSystemMonitorMetric(_ metric: SystemMonitorMetric) {
+        clearSystemMonitorPlacementFeedback()
+        reconcile { $0.toggleSystemMonitorMetric(metric) }
+        systemMonitorService?.updateEnabledMetrics(state.enabledSystemMonitorMetrics)
+        syncWindows()
+    }
+
+    func toggleSystemMonitorDetail() {
+        if isSystemMonitorDetailOpen {
+            closeSystemMonitorDetail()
+        } else {
+            guard state.systemMonitorPlacement.isEnabled && !isSystemMonitorSuppressed() else { return }
+            isBubbleStackExpanded = false
+            isSystemMonitorDetailOpen = true
+            ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(160)
+            updateOutsideClickMonitor()
+            syncWindows()
+        }
+    }
+
+    func closeSystemMonitorDetail() {
+        guard isSystemMonitorDetailOpen else { return }
+        isSystemMonitorDetailOpen = false
+        updateOutsideClickMonitor()
+        syncSystemMonitorWindow()
+    }
+
+    func showSystemMonitorContextMenu(anchoredTo anchor: NSView, capsuleRect: CGRect) {
+        refreshSeparatorBoundaryCache()
+        let target = SystemMonitorContextMenuTarget(controller: self)
+        let menu = target.makeMenu()
+        let y = anchor.isFlipped ? capsuleRect.maxY + 4 : capsuleRect.minY - 4
+        mirroredMenu = menu
+        withExtendedLifetime(target) {
+            _ = menu.popUp(positioning: nil, at: NSPoint(x: capsuleRect.minX, y: y), in: anchor)
+        }
+        mirroredMenu = nil
     }
 
     private func refreshActiveDisplayAndFullscreen(forceSync: Bool = false) {
@@ -595,6 +984,7 @@ final class NotchIslandController {
         let nextFullscreenHidden = menuHidden && !mouseAtTopEdge && !islandState.isExpanded && !isDragHoveringNotch
         if nextFullscreenHidden != isFullscreenHidden {
             isFullscreenHidden = nextFullscreenHidden
+            syncSystemMonitorService()
             needsSync = true
         }
 
@@ -634,11 +1024,23 @@ final class NotchIslandController {
             badgeMonitorTask = nil
             badgeRefreshTask?.cancel()
             badgeRefreshTask = nil
+            activatedBadgeFollowUpTask?.cancel()
+            activatedBadgeFollowUpTask = nil
+            menuBarEdgeTask?.cancel()
+            menuBarEdgeTask = nil
+            activeSessionWatchTask?.cancel()
+            activeSessionWatchTask = nil
+            isSystemMonitorDetailOpen = false
+            clearSystemMonitorPlacementFeedback()
+            syncSystemMonitorService()
             updateFullscreenPeekWatcher(active: false)
         } else {
             refreshActiveDisplayAndFullscreen(forceSync: true)
             startBadgeMonitor()
             refreshBadgesAsync()
+            syncSystemMonitorService()
+            refreshForegroundMenuBarEdgeAsync()
+            updateActiveSessionWatcherIfNeeded()
         }
     }
 
@@ -647,6 +1049,8 @@ final class NotchIslandController {
     func expand(to tab: DrawerTab? = nil) {
         let targetTab = tab ?? islandState.activeTab ?? .tray
         let wasExpanded = islandState.isExpanded
+        isBubbleStackExpanded = false
+        isSystemMonitorDetailOpen = false
         islandState = .expanded(targetTab)
         if !wasExpanded {
             ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(220)
@@ -662,6 +1066,41 @@ final class NotchIslandController {
     func selectTab(_ tab: DrawerTab) {
         isSettingsExpanded = false
         expand(to: tab)
+    }
+
+    func handleCancelOperation() {
+        if islandState.isExpanded {
+            collapseNow()
+        } else if isSystemMonitorDetailOpen {
+            closeSystemMonitorDetail()
+        } else if systemMonitorFloatingNotice != nil {
+            dismissSystemMonitorFloatingNotice()
+        } else if isBubbleStackExpanded {
+            collapseBubbleStack()
+        }
+    }
+
+    func setBubbleStackExpanded(_ expanded: Bool) {
+        let canExpand: Bool = if case .notifications(let snapshot) = activeBuddingBubble {
+            snapshot.isStackable
+        } else {
+            false
+        }
+        let next = expanded && canExpand
+        guard isBubbleStackExpanded != next else { return }
+        isBubbleStackExpanded = next
+        if next {
+            ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(160)
+        }
+        updateOutsideClickMonitor()
+        syncWindows()
+    }
+
+    func collapseBubbleStack() {
+        guard isBubbleStackExpanded else { return }
+        isBubbleStackExpanded = false
+        updateOutsideClickMonitor()
+        syncWindows()
     }
 
     func collapseNow() {
@@ -697,45 +1136,74 @@ final class NotchIslandController {
         syncWindows()
     }
 
-    /// Smart Direct bubble interaction:
-    /// - Volume HUD bubble: toggles mute immediately
-    /// - Single unread app: opens/reopens its main `.app` bundle (properly waking Helper-hosted apps like Feishu)
-    /// - Multiple unread apps (or right-click): pops a compact native unread menu directly beneath the bubble
-    func handleBuddingBubbleClicked(anchorView: NSView?, rightClick: Bool) {
-        guard let bubble = activeBuddingBubble else {
+    /// Direct click on the transient HUD bubble (volume toggles mute; brightness/backlight opens tray).
+    func handleHUDBubbleClicked() {
+        guard case .hud(let event) = activeBuddingBubble else {
             expand(to: .tray)
             return
         }
-        switch bubble {
-        case .hud(let event):
-            if event.kind == .volume, let mutedEvent = hudService.toggleVolumeMute() {
-                presentHUDEvent(mutedEvent)
-            } else {
-                expand(to: .tray)
-            }
-        case .task(let summary):
+        if event.kind == .volume, let mutedEvent = hudService.toggleVolumeMute() {
+            presentHUDEvent(mutedEvent)
+        } else {
+            expand(to: .tray)
+        }
+    }
+
+    /// Click on the collapsed multi-bubble stack:
+    /// - Left-click fans all bubbles out horizontally beneath the notch
+    /// - Right-click pops a unified quick menu listing every active notification
+    func handleCollapsedStackClicked(anchorView: NSView?, rightClick: Bool) {
+        guard case .notifications(let snapshot) = activeBuddingBubble, !snapshot.isEmpty else {
+            expand(to: .tray)
+            return
+        }
+        if rightClick, let anchorView, anchorView.window != nil {
+            showNotificationListMenu(snapshot.items, includeDismissAllTasks: true, anchoredTo: anchorView)
+        } else if snapshot.isStackable {
+            setBubbleStackExpanded(true)
+        } else if let sole = snapshot.items.first {
+            handleNotificationItemClicked(sole, anchorView: anchorView, rightClick: false)
+        }
+    }
+
+    /// Direct click on an individual notification bubble (either solo or inside the horizontally expanded fan).
+    func handleNotificationItemClicked(_ item: BubbleNotificationItem, anchorView: NSView?, rightClick: Bool) {
+        switch item {
+        case .task(let task):
             if rightClick, let anchorView, anchorView.window != nil {
-                showTaskBubbleMenu(summary, anchoredTo: anchorView)
-            } else if summary.totalActionableCount > 1 {
-                taskStore.dismissAllBubbles()
-                expand(to: .tasks)
+                showSingleTaskBubbleMenu(task, anchoredTo: anchorView)
             } else {
-                openTaskOrigin(summary.leadTask)
+                collapseBubbleStack()
+                openTaskOrigin(task)
             }
-        case .unread:
-            let items = unreadApps
-            guard !items.isEmpty else {
+        case .unread(let app):
+            guard let entry = visibleEntries.first(where: { $0.id == app.entryID }) else {
+                collapseBubbleStack()
                 expand(to: .tray)
                 return
             }
-            if !rightClick && items.count == 1 {
-                openOwningApplication(for: items[0].entry)
-            } else if let anchorView, anchorView.window != nil {
-                showUnreadBubbleMenu(items, anchoredTo: anchorView)
+            if rightClick, let anchorView, anchorView.window != nil {
+                showSingleUnreadBubbleMenu(entry: entry, badge: app.badge, anchoredTo: anchorView)
             } else {
-                openOwningApplication(for: items[0].entry)
+                collapseBubbleStack()
+                openOwningApplication(for: entry)
             }
         }
+    }
+
+    /// Click on the trailing `+N` overflow bubble in the horizontally expanded row.
+    func handleOverflowBubbleClicked(_ items: [BubbleNotificationItem], anchorView: NSView?) {
+        guard !items.isEmpty else { return }
+        if let anchorView, anchorView.window != nil {
+            showNotificationListMenu(items, includeDismissAllTasks: false, anchoredTo: anchorView)
+        } else if let first = items.first {
+            handleNotificationItemClicked(first, anchorView: nil, rightClick: false)
+        }
+    }
+
+    func icon(forEntryID id: StatusEntryID) -> NSImage? {
+        guard let entry = visibleEntries.first(where: { $0.id == id }) else { return nil }
+        return icon(for: entry)
     }
 
     func openOwningApplication(for entry: StatusEntry) {
@@ -757,9 +1225,24 @@ final class NotchIslandController {
         NSRunningApplication(processIdentifier: entry.pid)?.activate()
     }
 
-    private func showUnreadBubbleMenu(_ items: [(entry: StatusEntry, badge: NotificationBadge)], anchoredTo anchor: NSView) {
+    private func showNotificationListMenu(
+        _ items: [BubbleNotificationItem],
+        includeDismissAllTasks: Bool,
+        anchoredTo anchor: NSView
+    ) {
+        let target = NotificationStackMenuTarget(controller: self)
+        let menu = target.makeMenu(for: items, includeDismissAllTasks: includeDismissAllTasks)
+        let y = anchor.isFlipped ? anchor.bounds.maxY + 4 : anchor.bounds.minY - 4
+        mirroredMenu = menu
+        withExtendedLifetime(target) {
+            _ = menu.popUp(positioning: nil, at: NSPoint(x: 0, y: y), in: anchor)
+        }
+        mirroredMenu = nil
+    }
+
+    private func showSingleUnreadBubbleMenu(entry: StatusEntry, badge: NotificationBadge, anchoredTo anchor: NSView) {
         let target = UnreadBubbleMenuTarget(controller: self)
-        let menu = target.makeMenu(for: items)
+        let menu = target.makeMenu(for: [(entry: entry, badge: badge)])
         let y = anchor.isFlipped ? anchor.bounds.maxY + 4 : anchor.bounds.minY - 4
         mirroredMenu = menu
         withExtendedLifetime(target) {
@@ -797,7 +1280,10 @@ final class NotchIslandController {
     // MARK: - Outside Click Dismissal
 
     private func updateOutsideClickMonitor() {
-        guard islandState.isExpanded && !state.isDrawerPinned && !isTerminating else {
+        let shouldMonitorDrawer = islandState.isExpanded && !state.isDrawerPinned
+        let shouldMonitorBubbles = !islandState.isExpanded && isBubbleStackExpanded
+        let shouldMonitorMonitorDetail = isSystemMonitorDetailOpen
+        guard (shouldMonitorDrawer || shouldMonitorBubbles || shouldMonitorMonitorDetail) && !isTerminating else {
             stopOutsideClickMonitor()
             return
         }
@@ -820,6 +1306,23 @@ final class NotchIslandController {
     private func handleGlobalMouseDown(at appKitPoint: NSPoint) {
         if activeDraggedEntryID != nil {
             finishTrayDrag()
+        }
+        if isSystemMonitorDetailOpen {
+            if let until = ignoreOutsideClickUntil, ContinuousClock.now < until { return }
+            if mirroredMenu == nil,
+               !(systemMonitorPanel?.containsPointInSelfOrDetail(appKitPoint) ?? false)
+            {
+                closeSystemMonitorDetail()
+            }
+            if !islandState.isExpanded && !isBubbleStackExpanded {
+                return
+            }
+        }
+        if !islandState.isExpanded {
+            guard isBubbleStackExpanded, mirroredMenu == nil else { return }
+            if let until = ignoreOutsideClickUntil, ContinuousClock.now < until { return }
+            collapseBubbleStack()
+            return
         }
         guard islandState.isExpanded,
               !state.isDrawerPinned,
@@ -877,6 +1380,7 @@ final class NotchIslandController {
     }
 
     func openSettingsPanel() {
+        refreshSeparatorBoundaryCache()
         isSettingsExpanded = true
         expand(to: .tray)
     }
@@ -1210,6 +1714,7 @@ final class NotchIslandController {
         if changed {
             persistence.save(next)
         }
+        updateUnreadNotificationTracker()
         syncWindows()
         refreshBadgesAsync()
     }
@@ -1267,6 +1772,25 @@ final class NotchIslandController {
         }
     }
 
+    private func scheduleActivatedAppBadgeFollowUpIfNeeded() {
+        activatedBadgeFollowUpTask?.cancel()
+        activatedBadgeFollowUpTask = nil
+        guard !isSystemAsleep, !isTerminating,
+              let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+              unreadApps.contains(where: { $0.entry.bundleIdentifier == frontBundleID })
+        else { return }
+        activatedBadgeFollowUpTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(1_800))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.activatedBadgeFollowUpTask = nil
+            self.refreshBadgesAsync()
+        }
+    }
+
     private func refreshBadgesAsync() {
         guard !isSystemAsleep, !isTerminating else { return }
         badgeRefreshTask?.cancel()
@@ -1277,6 +1801,7 @@ final class NotchIslandController {
             badgeRefreshTask = nil
             if !entryBadges.isEmpty {
                 entryBadges = [:]
+                updateUnreadNotificationTracker()
                 syncWindows()
             }
             return
@@ -1288,6 +1813,7 @@ final class NotchIslandController {
             self.badgeRefreshTask = nil
             guard updated != self.entryBadges else { return }
             self.entryBadges = updated
+            self.updateUnreadNotificationTracker()
             self.syncWindows()
         }
     }
@@ -1462,16 +1988,164 @@ final class NotchIslandController {
         updateTaskReaperIfNeeded()
         updateTaskClockIfNeeded()
         syncWindows()
+
+        if let record = taskStore.tasks.first(where: { $0.id == payload.id }) {
+            resolveSessionTitleIfSupported(for: record)
+            if payload.status != .running, let integration = taskSessionIntegrations[payload.source] {
+                checkActiveSessionOnTaskArrival(taskID: payload.id, integration: integration)
+            } else {
+                updateActiveSessionWatcherIfNeeded()
+            }
+        } else {
+            updateActiveSessionWatcherIfNeeded()
+        }
+    }
+
+    /// If the user is already looking at the exact conversation when a task completes/fails/needs attention,
+    /// turn the newly arrived bubble into a brief 2.5s confirmation flash instead of leaving it pinned forever.
+    private func checkActiveSessionOnTaskArrival(taskID: String, integration: any TaskSessionIntegrating) {
+        arrivalSessionTasks[taskID]?.cancel()
+        pendingArrivalSessionChecks.insert(taskID)
+        arrivalSessionTasks[taskID] = Task { [weak self, integration] in
+            defer {
+                self?.arrivalSessionTasks[taskID] = nil
+                self?.pendingArrivalSessionChecks.remove(taskID)
+                self?.updateActiveSessionWatcherIfNeeded()
+            }
+            let activeTaskID = await integration.activeSessionTaskIDIfFrontmost()
+            guard !Task.isCancelled, let self else { return }
+            if let activeTaskID, activeTaskID.lowercased() == taskID.lowercased() {
+                if self.taskStore.setBubbleExpiration(Date().addingTimeInterval(2.5), for: taskID) {
+                    self.scheduleTaskBubbleExpirationIfNeeded()
+                    self.syncWindows()
+                }
+            }
+        }
+    }
+
+    /// Auto-dismisses persistent bubbles once the user switches back into their exact conversation.
+    /// Deliberately skips transient 2.5s arrival flashes (`bubbleExpiresAt != nil`) so they finish smoothly.
+    private func reconcileActiveSessionTaskBubblesAsync() {
+        guard !isSystemAsleep, !isTerminating else { return }
+        let now = Date()
+        let activeIntegrations = taskSessionIntegrations.values.filter { integration in
+            taskStore.hasPersistentActionableBubble(for: integration.source, at: now)
+        }
+        guard !activeIntegrations.isEmpty else { return }
+
+        Task { [weak self] in
+            guard let self else { return }
+            var dismissedAny = false
+            for integration in activeIntegrations {
+                guard !self.isTerminating, !self.isSystemAsleep else { return }
+                guard let activeTaskID = await integration.activeSessionTaskIDIfFrontmost() else { continue }
+                let targetLower = activeTaskID.lowercased()
+                let nowCheck = Date()
+                let matches = self.taskStore.tasks.filter {
+                    $0.source == integration.source
+                        && $0.bubbleExpiresAt == nil
+                        && !self.pendingArrivalSessionChecks.contains($0.id)
+                        && $0.isActionableForBubble(at: nowCheck)
+                        && $0.id.lowercased() == targetLower
+                }
+                for match in matches {
+                    self.taskStore.dismissBubble(for: match.id)
+                    dismissedAny = true
+                }
+            }
+            if dismissedAny {
+                self.scheduleTaskBubbleExpirationIfNeeded()
+                self.updateActiveSessionWatcherIfNeeded()
+                self.syncWindows()
+            }
+        }
+    }
+
+    /// Runs a lightweight 1.5s active-session check ONLY while both:
+    /// (1) an integrated source has a persistent actionable bubble, AND
+    /// (2) that source's host app is currently frontmost. Zero overhead otherwise.
+    private func updateActiveSessionWatcherIfNeeded() {
+        let shouldWatch: Bool = {
+            guard !isSystemAsleep, !isTerminating,
+                  let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            else { return false }
+            let now = Date()
+            return taskSessionIntegrations.values.contains { integration in
+                integration.source.defaultAppBundleID == frontBundleID
+                    && taskStore.hasPersistentActionableBubble(for: integration.source, at: now)
+            }
+        }()
+
+        guard shouldWatch else {
+            activeSessionWatchTask?.cancel()
+            activeSessionWatchTask = nil
+            return
+        }
+        guard activeSessionWatchTask == nil else { return }
+        activeSessionWatchTask = Task { [weak self] in
+            let clock = ContinuousClock()
+            while !Task.isCancelled {
+                do {
+                    try await clock.sleep(for: .milliseconds(1_500))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self, !self.isTerminating, !self.isSystemAsleep else { return }
+                self.reconcileActiveSessionTaskBubblesAsync()
+                let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                let now = Date()
+                let stillRelevant = self.taskSessionIntegrations.values.contains { integration in
+                    integration.source.defaultAppBundleID == frontBundleID
+                        && self.taskStore.hasPersistentActionableBubble(for: integration.source, at: now)
+                }
+                if !stillRelevant {
+                    break
+                }
+            }
+            self?.activeSessionWatchTask = nil
+        }
+    }
+
+    private func resolveSessionTitleIfSupported(for record: TaskRecord) {
+        guard let integration = taskSessionIntegrations[record.source] else { return }
+        let taskID = record.id
+        titleResolutionTasks[taskID]?.cancel()
+        titleResolutionTasks[taskID] = Task { [weak self, integration] in
+            defer { self?.titleResolutionTasks[taskID] = nil }
+            guard let resolved = await integration.resolveSessionTitle(for: record),
+                  !Task.isCancelled,
+                  let self
+            else { return }
+            if self.taskStore.updateResolvedTitle(for: taskID, title: resolved) {
+                self.syncWindows()
+            }
+        }
     }
 
     func openTaskOrigin(_ task: TaskRecord) {
         taskStore.dismissBubble(for: task.id)
         scheduleTaskBubbleExpirationIfNeeded()
+        updateActiveSessionWatcherIfNeeded()
         syncWindows()
 
         if let link = task.deepLinkURL, let url = URL(string: link), NSWorkspace.shared.open(url) {
             return
         }
+        if let integration = taskSessionIntegrations[task.source] {
+            sessionFocusTask?.cancel()
+            sessionFocusTask = Task { [weak self, integration] in
+                let focused = await integration.focusSession(for: task)
+                guard !Task.isCancelled, let self else { return }
+                if !focused {
+                    self.activateTaskOwningApp(for: task)
+                }
+            }
+            return
+        }
+        activateTaskOwningApp(for: task)
+    }
+
+    private func activateTaskOwningApp(for task: TaskRecord) {
         let bundleID = task.effectiveAppBundleID
         if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
             let config = NSWorkspace.OpenConfiguration()
@@ -1484,34 +2158,52 @@ final class NotchIslandController {
         }
     }
 
-    func setTaskBubbleHover(hovered: Bool, closeHovered: Bool) {
-        if isHoveringTaskBubble != hovered {
-            isHoveringTaskBubble = hovered
-        }
-        if isHoveringTaskBubbleClose != closeHovered {
-            isHoveringTaskBubbleClose = closeHovered
-        }
+    func dismissTaskBubble(id: String) {
+        taskStore.dismissBubble(for: id)
+        scheduleTaskBubbleExpirationIfNeeded()
+        updateActiveSessionWatcherIfNeeded()
+        syncWindows()
     }
 
-    func dismissActiveTaskBubble() {
-        guard let summary = activeTaskBubble else { return }
-        taskStore.dismissBubble(for: summary.leadTask.id)
-        if activeTaskBubble == nil {
-            isHoveringTaskBubble = false
-            isHoveringTaskBubbleClose = false
-        }
+    func dismissUnreadBubble(dedupKey: String, badge: NotificationBadge) {
+        unreadDismissalTracker.dismiss(key: dedupKey, badge: badge)
         syncWindows()
+    }
+
+    func dismissUnreadBubble(for entry: StatusEntry) {
+        guard let badge = entryBadges[entry.id], badge != .none else { return }
+        dismissUnreadBubble(dedupKey: Self.unreadDedupKey(for: entry), badge: badge)
     }
 
     func dismissAllTaskBubbles() {
         taskStore.dismissAllBubbles()
-        isHoveringTaskBubble = false
-        isHoveringTaskBubbleClose = false
+        scheduleTaskBubbleExpirationIfNeeded()
+        updateActiveSessionWatcherIfNeeded()
         syncWindows()
     }
 
-    private func showTaskBubbleMenu(_ summary: TaskBubbleSummary, anchoredTo anchor: NSView) {
-        let target = TaskBubbleMenuTarget(controller: self, summary: summary)
+    /// Dismisses every currently surfaced notification bubble:
+    /// - AI/terminal tasks are marked bubble-dismissed (records stay in the Tasks tab).
+    /// - Unread apps are temporarily dismissed at their current badge watermark so any new message
+    ///   immediately re-surfaces without permanently muting the app.
+    func dismissAllNotificationBubbles() {
+        taskStore.dismissAllBubbles()
+        for pair in unreadApps {
+            unreadDismissalTracker.dismiss(
+                key: Self.unreadDedupKey(for: pair.entry),
+                badge: pair.badge
+            )
+        }
+        isBubbleStackExpanded = false
+        updateOutsideClickMonitor()
+        scheduleTaskBubbleExpirationIfNeeded()
+        updateActiveSessionWatcherIfNeeded()
+        syncWindows()
+    }
+
+    private func showSingleTaskBubbleMenu(_ task: TaskRecord, anchoredTo anchor: NSView) {
+        let actionableCount = taskStore.actionableBubbleTasks(at: Date()).count
+        let target = TaskBubbleMenuTarget(controller: self, task: task, totalTaskBubbleCount: actionableCount)
         let menu = target.makeMenu()
         let y = anchor.isFlipped ? anchor.bounds.maxY + 4 : anchor.bounds.minY - 4
         mirroredMenu = menu
@@ -1524,6 +2216,7 @@ final class NotchIslandController {
     func removeTask(id: String) {
         taskStore.removeTask(id: id)
         scheduleTaskBubbleExpirationIfNeeded()
+        updateActiveSessionWatcherIfNeeded()
         updateTaskReaperIfNeeded()
         updateTaskClockIfNeeded()
         syncWindows()
@@ -1532,6 +2225,7 @@ final class NotchIslandController {
     func clearFinishedTasks() {
         taskStore.clearFinished()
         scheduleTaskBubbleExpirationIfNeeded()
+        updateActiveSessionWatcherIfNeeded()
         syncWindows()
     }
 
@@ -1549,6 +2243,7 @@ final class NotchIslandController {
             }
             guard !Task.isCancelled, let self else { return }
             self.scheduleTaskBubbleExpirationIfNeeded()
+            self.updateActiveSessionWatcherIfNeeded()
             self.syncWindows()
         }
     }
@@ -1608,6 +2303,71 @@ final class NotchIslandController {
     }
 }
 
+// MARK: - System Monitor Capsule Context Menu
+
+private final class SystemMonitorContextMenuTarget: NSObject {
+    private weak var controller: NotchIslandController?
+
+    init(controller: NotchIslandController) {
+        self.controller = controller
+    }
+
+    func makeMenu() -> NSMenu {
+        let menu = NSMenu()
+        guard let controller else { return menu }
+
+        let leftFits = controller.systemMonitorSpaceStatus(for: .leftOfNotch).fits
+        let leftTitle = leftFits || controller.state.systemMonitorPlacement == .leftOfNotch
+            ? "停靠在刘海左侧"
+            : "停靠在刘海左侧（空间不足）"
+        let left = item(leftTitle, #selector(placeLeft))
+        left.state = controller.state.systemMonitorPlacement == .leftOfNotch ? .on : .off
+        menu.addItem(left)
+
+        let rightFits = controller.systemMonitorSpaceStatus(for: .rightOfNotch).fits
+        let rightTitle = rightFits || controller.state.systemMonitorPlacement == .rightOfNotch
+            ? "停靠在刘海右侧"
+            : "停靠在刘海右侧（空间不足）"
+        let right = item(rightTitle, #selector(placeRight))
+        right.state = controller.state.systemMonitorPlacement == .rightOfNotch ? .on : .off
+        menu.addItem(right)
+
+        menu.addItem(.separator())
+
+        let metricsSubmenu = NSMenu()
+        for metric in SystemMonitorMetric.allCases {
+            let mItem = NSMenuItem(title: metric.shortLabel, action: #selector(toggleMetric(_:)), keyEquivalent: "")
+            mItem.target = self
+            mItem.representedObject = metric.rawValue
+            mItem.state = controller.state.enabledSystemMonitorMetrics.contains(metric) ? .on : .off
+            metricsSubmenu.addItem(mItem)
+        }
+        let metricsParent = NSMenuItem(title: "显示指标", action: nil, keyEquivalent: "")
+        metricsParent.submenu = metricsSubmenu
+        menu.addItem(metricsParent)
+
+        menu.addItem(.separator())
+        menu.addItem(item("关闭实时状态胶囊", #selector(disableMonitor)))
+        return menu
+    }
+
+    private func item(_ title: String, _ action: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        return item
+    }
+
+    @objc private func placeLeft() { controller?.setSystemMonitorPlacement(.leftOfNotch) }
+    @objc private func placeRight() { controller?.setSystemMonitorPlacement(.rightOfNotch) }
+    @objc private func disableMonitor() { controller?.setSystemMonitorPlacement(.off) }
+    @objc private func toggleMetric(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let metric = SystemMonitorMetric(rawValue: raw)
+        else { return }
+        controller?.toggleSystemMonitorMetric(metric)
+    }
+}
+
 // MARK: - Separator Right-Click Quick Menu Target
 
 private final class SeparatorContextMenuTarget: NSObject {
@@ -1662,21 +2422,23 @@ private final class SeparatorContextMenuTarget: NSObject {
 
 private final class TaskBubbleMenuTarget: NSObject {
     private weak var controller: NotchIslandController?
-    private let summary: TaskBubbleSummary
+    private let task: TaskRecord
+    private let totalTaskBubbleCount: Int
 
-    init(controller: NotchIslandController, summary: TaskBubbleSummary) {
+    init(controller: NotchIslandController, task: TaskRecord, totalTaskBubbleCount: Int) {
         self.controller = controller
-        self.summary = summary
+        self.task = task
+        self.totalTaskBubbleCount = totalTaskBubbleCount
     }
 
     func makeMenu() -> NSMenu {
         let menu = NSMenu()
-        menu.addItem(item("消掉此提醒", #selector(dismissCurrent)))
-        if summary.totalActionableCount > 1 {
-            menu.addItem(item("消掉全部任务提醒（\(summary.totalActionableCount)）", #selector(dismissAll)))
+        menu.addItem(item("消掉此提醒（\(task.compactBubbleText)）", #selector(dismissCurrent)))
+        if totalTaskBubbleCount > 1 {
+            menu.addItem(item("消掉全部任务提醒（\(totalTaskBubbleCount)）", #selector(dismissAll)))
         }
         menu.addItem(.separator())
-        menu.addItem(item("跳转到 \(summary.leadTask.source.displayName)", #selector(openLead)))
+        menu.addItem(item("跳转到 \(task.source.displayName)", #selector(openTask)))
         menu.addItem(item("展开任务列表", #selector(openTasksTab)))
         return menu
     }
@@ -1687,12 +2449,100 @@ private final class TaskBubbleMenuTarget: NSObject {
         return item
     }
 
-    @objc private func dismissCurrent() { controller?.dismissActiveTaskBubble() }
+    @objc private func dismissCurrent() { controller?.dismissTaskBubble(id: task.id) }
     @objc private func dismissAll() { controller?.dismissAllTaskBubbles() }
-    @objc private func openLead() { controller?.openTaskOrigin(summary.leadTask) }
+    @objc private func openTask() {
+        controller?.collapseBubbleStack()
+        controller?.openTaskOrigin(task)
+    }
     @objc private func openTasksTab() {
         controller?.dismissAllTaskBubbles()
         controller?.expand(to: .tasks)
+    }
+}
+
+// MARK: - Mixed Notification Stack & Overflow Menu Delegate
+
+private final class NotificationStackMenuTarget: NSObject {
+    private weak var controller: NotchIslandController?
+    private var itemsByTag: [Int: BubbleNotificationItem] = [:]
+
+    init(controller: NotchIslandController) {
+        self.controller = controller
+    }
+
+    func makeMenu(for items: [BubbleNotificationItem], includeDismissAllTasks: Bool) -> NSMenu {
+        let menu = NSMenu()
+        var taskCount = 0
+
+        for (index, entry) in items.enumerated() {
+            itemsByTag[index] = entry
+            switch entry {
+            case .task(let record):
+                taskCount += 1
+                let detail = record.title.isEmpty ? record.detail : record.title
+                let menuItem = NSMenuItem(
+                    title: "\(record.compactBubbleText)  ·  \(detail)",
+                    action: #selector(selectItem(_:)),
+                    keyEquivalent: ""
+                )
+                menuItem.target = self
+                menuItem.tag = index
+                let symbol: String = switch record.status {
+                case .needsAttention: "exclamationmark.circle.fill"
+                case .failed: "xmark.circle.fill"
+                case .completed: "checkmark.circle.fill"
+                case .running: "circle.fill"
+                }
+                menuItem.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+                menu.addItem(menuItem)
+
+            case .unread(let app):
+                let countLabel = app.badge.displayText.map { $0.isEmpty ? "新消息" : "\($0) 条未读" } ?? "新消息"
+                let menuItem = NSMenuItem(
+                    title: "\(app.appName)  ·  \(countLabel)",
+                    action: #selector(selectItem(_:)),
+                    keyEquivalent: ""
+                )
+                menuItem.target = self
+                menuItem.tag = index
+                if let icon = controller?.icon(forEntryID: app.entryID)?.copy() as? NSImage {
+                    icon.size = NSSize(width: 16, height: 16)
+                    menuItem.image = icon
+                }
+                menu.addItem(menuItem)
+            }
+        }
+
+        if includeDismissAllTasks && !items.isEmpty {
+            menu.addItem(.separator())
+            let dismissAll = NSMenuItem(
+                title: items.count > 1 ? "消掉全部通知提醒（\(items.count)）" : "消掉此通知提醒",
+                action: #selector(dismissAllNotifications),
+                keyEquivalent: ""
+            )
+            dismissAll.target = self
+            menu.addItem(dismissAll)
+        }
+
+        menu.addItem(.separator())
+        let expandItem = NSMenuItem(title: "展开灵动岛", action: #selector(expandIsland), keyEquivalent: "")
+        expandItem.target = self
+        menu.addItem(expandItem)
+        return menu
+    }
+
+    @objc private func selectItem(_ sender: NSMenuItem) {
+        guard let item = itemsByTag[sender.tag] else { return }
+        controller?.handleNotificationItemClicked(item, anchorView: nil, rightClick: false)
+    }
+
+    @objc private func dismissAllNotifications() {
+        controller?.dismissAllNotificationBubbles()
+    }
+
+    @objc private func expandIsland() {
+        controller?.expand(to: .tray)
     }
 }
 
@@ -1723,17 +2573,34 @@ private final class UnreadBubbleMenuTarget: NSObject {
 
         menu.addItem(.separator())
 
-        let muteSubmenu = NSMenu()
-        for (index, pair) in items.enumerated() {
-            let muteItem = NSMenuItem(title: "忽略 \(pair.entry.appName) 红点", action: #selector(muteEntry(_:)), keyEquivalent: "")
-            muteItem.target = self
-            muteItem.tag = index
-            muteSubmenu.addItem(muteItem)
-        }
-        let muteParent = NSMenuItem(title: "忽略红点通知", action: nil, keyEquivalent: "")
-        muteParent.submenu = muteSubmenu
-        menu.addItem(muteParent)
+        if items.count == 1, let single = items.first {
+            let dismissItem = NSMenuItem(
+                title: "消掉此提醒（有新消息自动再显）",
+                action: #selector(dismissEntry(_:)),
+                keyEquivalent: ""
+            )
+            dismissItem.target = self
+            dismissItem.tag = 0
+            menu.addItem(dismissItem)
 
+            let muteItem = NSMenuItem(title: "永久忽略 \(single.entry.appName) 红点", action: #selector(muteEntry(_:)), keyEquivalent: "")
+            muteItem.target = self
+            muteItem.tag = 0
+            menu.addItem(muteItem)
+        } else {
+            let muteSubmenu = NSMenu()
+            for (index, pair) in items.enumerated() {
+                let muteItem = NSMenuItem(title: "永久忽略 \(pair.entry.appName) 红点", action: #selector(muteEntry(_:)), keyEquivalent: "")
+                muteItem.target = self
+                muteItem.tag = index
+                muteSubmenu.addItem(muteItem)
+            }
+            let muteParent = NSMenuItem(title: "永久忽略红点通知", action: nil, keyEquivalent: "")
+            muteParent.submenu = muteSubmenu
+            menu.addItem(muteParent)
+        }
+
+        menu.addItem(.separator())
         let expandItem = NSMenuItem(title: "展开灵动岛", action: #selector(expandIsland), keyEquivalent: "")
         expandItem.target = self
         menu.addItem(expandItem)
@@ -1742,7 +2609,13 @@ private final class UnreadBubbleMenuTarget: NSObject {
 
     @objc private func openEntry(_ sender: NSMenuItem) {
         guard let entry = entriesByTag[sender.tag] else { return }
+        controller?.collapseBubbleStack()
         controller?.openOwningApplication(for: entry)
+    }
+
+    @objc private func dismissEntry(_ sender: NSMenuItem) {
+        guard let entry = entriesByTag[sender.tag] else { return }
+        controller?.dismissUnreadBubble(for: entry)
     }
 
     @objc private func muteEntry(_ sender: NSMenuItem) {

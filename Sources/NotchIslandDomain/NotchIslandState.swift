@@ -15,6 +15,10 @@ public struct NotchIslandState: Codable, Equatable, Sendable {
     public var isHUDInterceptionEnabled: Bool
     /// Opt-in AI/terminal task sources allowed to surface in Notch Island (`antigravity` & `codex` default off until enabled in settings).
     public var enabledTaskSources: Set<TaskSource>
+    /// Placement of the built-in real-time system monitor obsidian capsule (`.off`, `.leftOfNotch`, `.rightOfNotch`).
+    public var systemMonitorPlacement: SystemMonitorPlacement
+    /// Enabled real-time metrics displayed inside the system monitor capsule.
+    public var enabledSystemMonitorMetrics: Set<SystemMonitorMetric>
 
     public init(
         orderedIDs: [StatusEntryID] = [],
@@ -24,7 +28,9 @@ public struct NotchIslandState: Codable, Equatable, Sendable {
         pinnedShelfPaths: [String] = [],
         isDrawerPinned: Bool = false,
         isHUDInterceptionEnabled: Bool = true,
-        enabledTaskSources: Set<TaskSource> = [.terminal]
+        enabledTaskSources: Set<TaskSource> = [.terminal],
+        systemMonitorPlacement: SystemMonitorPlacement = .leftOfNotch,
+        enabledSystemMonitorMetrics: Set<SystemMonitorMetric> = SystemMonitorMetric.defaultEnabled
     ) {
         self.orderedIDs = orderedIDs
         self.hiddenIDs = hiddenIDs
@@ -34,6 +40,8 @@ public struct NotchIslandState: Codable, Equatable, Sendable {
         self.isDrawerPinned = isDrawerPinned
         self.isHUDInterceptionEnabled = isHUDInterceptionEnabled
         self.enabledTaskSources = enabledTaskSources
+        self.systemMonitorPlacement = systemMonitorPlacement
+        self.enabledSystemMonitorMetrics = enabledSystemMonitorMetrics
     }
 
     public init(from decoder: any Decoder) throws {
@@ -46,6 +54,18 @@ public struct NotchIslandState: Codable, Equatable, Sendable {
         self.isDrawerPinned = try c.decodeIfPresent(Bool.self, forKey: .isDrawerPinned) ?? false
         self.isHUDInterceptionEnabled = try c.decodeIfPresent(Bool.self, forKey: .isHUDInterceptionEnabled) ?? true
         self.enabledTaskSources = try c.decodeIfPresent(Set<TaskSource>.self, forKey: .enabledTaskSources) ?? [.terminal]
+        self.systemMonitorPlacement = try c.decodeIfPresent(SystemMonitorPlacement.self, forKey: .systemMonitorPlacement) ?? .leftOfNotch
+        self.enabledSystemMonitorMetrics = try c.decodeIfPresent(Set<SystemMonitorMetric>.self, forKey: .enabledSystemMonitorMetrics) ?? SystemMonitorMetric.defaultEnabled
+    }
+
+    public mutating func toggleSystemMonitorMetric(_ metric: SystemMonitorMetric) {
+        if enabledSystemMonitorMetrics.contains(metric) {
+            // Keep at least one metric active while the capsule is enabled.
+            guard enabledSystemMonitorMetrics.count > 1 else { return }
+            enabledSystemMonitorMetrics.remove(metric)
+        } else {
+            enabledSystemMonitorMetrics.insert(metric)
+        }
     }
 
     public func isTaskSourceEnabled(_ source: TaskSource) -> Bool {

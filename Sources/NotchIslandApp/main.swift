@@ -17,16 +17,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hudService: SystemHUDService(),
         fileShelfService: FileShelfService(),
         taskServer: TaskSocketServer(),
-        taskHookService: TaskHookConfigService()
+        taskHookService: TaskHookConfigService(),
+        taskSessionIntegrations: [AntigravitySessionIntegration()],
+        systemMonitorService: SystemMonitorService()
     )
 
     private var islandPanel: NotchIslandPanel?
+    private var systemMonitorPanel: SystemMonitorPanel?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let island = NotchIslandPanel(controller: controller)
+        let monitor = SystemMonitorPanel(controller: controller)
         self.islandPanel = island
+        self.systemMonitorPanel = monitor
 
-        controller.connect(islandPanel: island)
+        controller.connect(islandPanel: island, systemMonitorPanel: monitor)
         controller.start()
     }
 

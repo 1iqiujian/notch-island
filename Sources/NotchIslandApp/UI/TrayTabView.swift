@@ -11,11 +11,16 @@ struct TrayTabView: View {
     static let horizontalSpacing: CGFloat = 6
     static let verticalSpacing: CGFloat = 6
     private static let settingRowHeight: CGFloat = 25
+    private static let settingsNoticeHeight: CGFloat = 28
     private static let settingsActionHeight: CGFloat = 22
     private static let settingsSpacing: CGFloat = 5
     private static let settingsVerticalPadding: CGFloat = 5
-    static let preferencesHeight = 3 * settingRowHeight + settingsActionHeight
-        + 3 * settingsSpacing + 2 * settingsVerticalPadding
+    static func preferencesHeight(showMonitorMetrics: Bool, showMonitorNotice: Bool = false) -> CGFloat {
+        let rows: CGFloat = showMonitorMetrics ? 5 : 4
+        let noticeExtra: CGFloat = showMonitorNotice ? (settingsNoticeHeight + settingsSpacing) : 0
+        return rows * settingRowHeight + noticeExtra + settingsActionHeight
+            + rows * settingsSpacing + 2 * settingsVerticalPadding
+    }
 
     let controller: NotchIslandController
     @State private var isRightBarTargeted = false
@@ -279,6 +284,16 @@ struct TrayTabView: View {
     /// Clean preferences-only panel (permissions live in the dedicated standalone onboarding window).
     private var preferencesView: some View {
         VStack(spacing: Self.settingsSpacing) {
+            systemMonitorPlacementRow
+
+            if let notice = controller.systemMonitorSettingsNotice {
+                systemMonitorNoticeRow(notice)
+            }
+
+            if controller.state.systemMonitorPlacement.isEnabled {
+                systemMonitorMetricsRow
+            }
+
             settingToggleRow(
                 title: "音量/亮度 HUD 接管",
                 isOn: controller.state.isHUDInterceptionEnabled
@@ -309,6 +324,112 @@ struct TrayTabView: View {
         .padding(.horizontal, 22)
         .padding(.vertical, Self.settingsVerticalPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var systemMonitorPlacementRow: some View {
+        HStack(spacing: 8) {
+            Text("实时状态胶囊")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.white.opacity(0.88))
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            HStack(spacing: 2) {
+                ForEach(SystemMonitorPlacement.allCases) { placement in
+                    let active = controller.state.systemMonitorPlacement == placement
+                    Button {
+                        controller.setSystemMonitorPlacement(placement)
+                    } label: {
+                        Text(placement.shortTitle)
+                            .font(.system(size: 9.5, weight: active ? .semibold : .medium))
+                            .foregroundStyle(active ? Color.white : Color.white.opacity(0.55))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(active ? Color.accentColor.opacity(0.75) : Color.clear, in: .capsule)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(2)
+            .background(Color.white.opacity(0.08), in: .capsule)
+        }
+        .padding(.horizontal, 9)
+        .frame(height: Self.settingRowHeight)
+        .background(Color.white.opacity(0.06), in: .rect(cornerRadius: 9))
+    }
+
+    private func systemMonitorNoticeRow(_ notice: NotchIslandController.SystemMonitorSettingsNotice) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10))
+                .foregroundStyle(Color(red: 1.0, green: 0.66, blue: 0.19))
+            Text(notice.message)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.88))
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if notice.showOrganizeRightBar {
+                Button("整理右栏") {
+                    controller.openTrayToOrganizeRightBar()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 2.5)
+                .background(Color.accentColor.opacity(0.65), in: .capsule)
+                .contentShape(.rect)
+            }
+            if notice.showSwitchLeft {
+                Button("切回左侧") {
+                    controller.setSystemMonitorPlacement(.leftOfNotch)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.92))
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 2.5)
+                .background(Color.white.opacity(0.16), in: .capsule)
+                .contentShape(.rect)
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(height: Self.settingsNoticeHeight)
+        .background(Color.orange.opacity(0.15), in: .rect(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.75)
+        )
+    }
+
+    private var systemMonitorMetricsRow: some View {
+        HStack(spacing: 6) {
+            Text("监控指标")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.68))
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            HStack(spacing: 4) {
+                ForEach(SystemMonitorMetric.allCases) { metric in
+                    let active = controller.state.enabledSystemMonitorMetrics.contains(metric)
+                    Button {
+                        controller.toggleSystemMonitorMetric(metric)
+                    } label: {
+                        Text(metric.shortLabel)
+                            .font(.system(size: 9.5, weight: active ? .semibold : .medium))
+                            .foregroundStyle(active ? Color.white.opacity(0.94) : Color.white.opacity(0.45))
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2.5)
+                            .background(active ? Color.white.opacity(0.16) : Color.white.opacity(0.04), in: .capsule)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(height: Self.settingRowHeight)
+        .background(Color.white.opacity(0.045), in: .rect(cornerRadius: 9))
     }
 
     private func settingToggleRow(title: String, isOn: Bool, action: @escaping () -> Void) -> some View {

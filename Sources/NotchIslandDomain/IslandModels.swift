@@ -16,12 +16,162 @@ public enum IslandState: Equatable, Sendable {
     }
 }
 
-/// Pure-black liquid bubble that buds off the right edge of the physical notch
-/// when a notification count or status capsule (HUD / AI task) is active.
+/// Pure-black liquid bubble(s) beneath the physical notch:
+/// - `.hud`: transient 1.65s system HUD temporarily taking over the bubble slot
+/// - `.notifications`: coexisting AI/terminal tasks and hidden-app unread notifications (single or stacked)
 public enum BuddingBubble: Equatable, Sendable {
     case hud(HUDEvent)
-    case task(TaskBubbleSummary)
-    case unread(UnreadSummary)
+    case notifications(BubbleStackSnapshot)
+}
+
+/// Per-application unread notification surfaced in the multi-bubble stack beneath the notch.
+public struct UnreadAppBubbleItem: Equatable, Sendable {
+    public let entryID: StatusEntryID
+    public let dedupKey: String
+    public let appName: String
+    public let badge: NotificationBadge
+    public let updatedAt: Date
+
+    public init(
+        entryID: StatusEntryID,
+        dedupKey: String,
+        appName: String,
+        badge: NotificationBadge,
+        updatedAt: Date
+    ) {
+        self.entryID = entryID
+        self.dedupKey = dedupKey
+        self.appName = appName
+        self.badge = badge
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Single coexisting notification item (either an actionable AI/terminal task or a hidden app with unread badges).
+public enum BubbleNotificationItem: Identifiable, Equatable, Sendable {
+    case task(TaskRecord)
+    case unread(UnreadAppBubbleItem)
+
+    public var id: String {
+        switch self {
+        case .task(let record): "task:\(record.id)"
+        case .unread(let app): "unread:\(app.dedupKey)"
+        }
+    }
+
+    /// Blocking tasks (`needsAttention` > `failed`) surface ahead of routine notifications;
+    /// `completed` tasks and app `unread` badges share the same tier so the freshest event rises to the front.
+    public var stackPriority: Int {
+        switch self {
+        case .task(let record):
+            switch record.status {
+            case .needsAttention: 2
+            case .failed: 1
+            case .completed, .running: 0
+            }
+        case .unread:
+            0
+        }
+    }
+
+    public var updatedAt: Date {
+        switch self {
+        case .task(let record): record.updatedAt
+        case .unread(let app): app.updatedAt
+        }
+    }
+}
+
+/// Tracks per-app unread badge watermarks for temporarily dismissed unread bubbles.
+/// Dismissing an unread bubble hides the current wave without permanently muting the app:
+/// - If the unread count increases (e.g. 3 -> 4 or dot -> 1), the bubble immediately re-surfaces.
+/// - If the unread count decreases (e.g. 3 -> 1), the watermark ratchets down to 1 so a later
+///   new message (1 -> 2) still re-surfaces reliably.
+/// - Once the app clears to `.none`, the watermark is removed completely.
+public struct UnreadBubbleDismissalTracker: Equatable, Sendable {
+    private var baselines: [String: NotificationBadge] = [:]
+
+    public init() {}
+
+    public mutating func dismiss(key: String, badge: NotificationBadge) {
+        guard badge != .none else { return }
+        baselines[key] = badge
+    }
+
+    @discardableResult
+    public mutating func reconcile(liveBadges: [String: NotificationBadge]) -> Set<String> {
+        var resurfaced: Set<String> = []
+        for (key, baseline) in baselines {
+            guard let live = liveBadges[key], live != .none else {
+                baselines.removeValue(forKey: key)
+                continue
+            }
+            if Self.hasIncreased(from: baseline, to: live) {
+                baselines.removeValue(forKey: key)
+                resurfaced.insert(key)
+            } else if Self.hasDecreased(from: baseline, to: live) {
+                baselines[key] = live
+            }
+        }
+        return resurfaced
+    }
+
+    public func isDismissed(key: String, currentBadge: NotificationBadge) -> Bool {
+        guard currentBadge != .none, let baseline = baselines[key] else { return false }
+        return !Self.hasIncreased(from: baseline, to: currentBadge)
+    }
+
+    private static func hasIncreased(from old: NotificationBadge, to new: NotificationBadge) -> Bool {
+        switch (old, new) {
+        case (.none, .dot), (.none, .count): true
+        case (.dot, .count(let n)): n > 0
+        case (.count(let a), .count(let b)): b > a
+        default: false
+        }
+    }
+
+    private static func hasDecreased(from old: NotificationBadge, to new: NotificationBadge) -> Bool {
+        switch (old, new) {
+        case (.count(let a), .count(let b)): b < a
+        case (.count, .dot): true
+        default: false
+        }
+    }
+}
+
+/// Deterministic ordered snapshot of coexisting notification bubbles (front item at index 0,
+/// up to `maxVisible` expanded pills, and any overflow items folded into a trailing `+N` pill).
+public struct BubbleStackSnapshot: Equatable, Sendable {
+    public static let defaultMaxVisible = 4
+
+    public let items: [BubbleNotificationItem]
+    public let visibleItems: [BubbleNotificationItem]
+    public let overflowItems: [BubbleNotificationItem]
+
+    public var isEmpty: Bool { items.isEmpty }
+    public var isStackable: Bool { items.count > 1 }
+    public var hiddenStackCount: Int { max(0, items.count - 1) }
+
+    public init(items: [BubbleNotificationItem], maxVisible: Int = defaultMaxVisible) {
+        let sorted = items.sorted { lhs, rhs in
+            if lhs.stackPriority != rhs.stackPriority {
+                return lhs.stackPriority > rhs.stackPriority
+            }
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            return lhs.id < rhs.id
+        }
+        self.items = sorted
+        let cap = max(1, maxVisible)
+        if sorted.count <= cap {
+            self.visibleItems = sorted
+            self.overflowItems = []
+        } else {
+            self.visibleItems = Array(sorted.prefix(cap))
+            self.overflowItems = Array(sorted.dropFirst(cap))
+        }
+    }
 }
 
 public enum DrawerTab: String, CaseIterable, Identifiable, Equatable, Sendable {

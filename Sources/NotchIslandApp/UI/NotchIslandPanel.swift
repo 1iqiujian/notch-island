@@ -45,7 +45,7 @@ final class NotchIslandPanel: NSPanel {
     }
 
     override func cancelOperation(_ sender: Any?) {
-        controller?.collapseNow()
+        controller?.handleCancelOperation()
     }
 
     override func keyDown(with event: NSEvent) {
@@ -67,6 +67,7 @@ final class NotchIslandPanel: NSPanel {
     private var lastGeometry: ActiveDisplayGeometry?
     private var lastState: IslandState = .collapsed
     private var lastBubble: BuddingBubble?
+    private var lastBubbleStackExpanded = false
     private var lastDrawerWidth: CGFloat = NotchWindowLayout.expandedWidth
     private var lastDrawerHeight: CGFloat = 196
     private var lastDragHovering = false
@@ -75,6 +76,7 @@ final class NotchIslandPanel: NSPanel {
         geometry: ActiveDisplayGeometry,
         state: IslandState,
         bubble: BuddingBubble?,
+        bubbleStackExpanded: Bool,
         preferredDrawerWidth: CGFloat,
         preferredDrawerHeight: CGFloat,
         dragHovering: Bool,
@@ -84,6 +86,7 @@ final class NotchIslandPanel: NSPanel {
         lastGeometry = geometry
         lastState = state
         lastBubble = bubble
+        lastBubbleStackExpanded = bubbleStackExpanded
         lastDrawerWidth = preferredDrawerWidth
         lastDrawerHeight = preferredDrawerHeight
         lastDragHovering = dragHovering
@@ -93,14 +96,19 @@ final class NotchIslandPanel: NSPanel {
             return
         }
 
-        // Keep a generous constant canvas ONLY while expanded or mid-collapse so 120Hz springs never resize the NSWindow;
-        // while collapsed (including jelly hover and right-side budding bubbles), keep the panel frame tightly hugged
-        // around the notch (+ active bubble) so transparent overhang NEVER intercepts clicks on the native right bar.
+        // Keep a generous constant canvas while expanded or mid-collapse so 120Hz springs never resize the NSWindow;
+        // while collapsed, hug the notch tightly (widening cleanly ONLY while the bottom multi-bubble fan is expanded;
+        // transparent top areas outside the notch return `nil` from `hitTest` so the native menu bar stays untouched).
         let useTightFrame = !state.isExpanded && !canvasView.isExpandedVisualState
         let effectiveBubble = bubble ?? (canvasView.isShowingBubbleVisualState ? previousBubble : nil)
+        let expandBubbleFrame = bubbleStackExpanded || canvasView.isBubbleStackExpandedVisualState
+        let expandedBubbleRowWidth = expandBubbleFrame
+            ? LiquidNotchCanvasView.estimatedExpandedBubbleRowWidth(for: effectiveBubble)
+            : 0
         let desiredFrame = Self.computePanelFrame(
             geometry: geometry,
             bubble: effectiveBubble,
+            expandedBubbleRowWidth: expandedBubbleRowWidth,
             preferredDrawerWidth: preferredDrawerWidth,
             preferredDrawerHeight: preferredDrawerHeight,
             tightCollapsed: useTightFrame
@@ -116,6 +124,7 @@ final class NotchIslandPanel: NSPanel {
             drawerWidth: preferredDrawerWidth,
             drawerHeight: preferredDrawerHeight,
             bubble: bubble,
+            bubbleStackExpanded: bubbleStackExpanded,
             dragHovering: dragHovering
         )
 
@@ -130,9 +139,14 @@ final class NotchIslandPanel: NSPanel {
               !canvasView.isExpandedVisualState,
               isVisible
         else { return }
+        let expandBubbleFrame = lastBubbleStackExpanded || canvasView.isBubbleStackExpandedVisualState
+        let expandedBubbleRowWidth = expandBubbleFrame
+            ? LiquidNotchCanvasView.estimatedExpandedBubbleRowWidth(for: lastBubble)
+            : 0
         let tightFrame = Self.computePanelFrame(
             geometry: geometry,
             bubble: lastBubble,
+            expandedBubbleRowWidth: expandedBubbleRowWidth,
             preferredDrawerWidth: lastDrawerWidth,
             preferredDrawerHeight: lastDrawerHeight,
             tightCollapsed: true
@@ -146,6 +160,7 @@ final class NotchIslandPanel: NSPanel {
             drawerWidth: lastDrawerWidth,
             drawerHeight: lastDrawerHeight,
             bubble: lastBubble,
+            bubbleStackExpanded: lastBubbleStackExpanded,
             dragHovering: lastDragHovering
         )
     }
@@ -153,6 +168,7 @@ final class NotchIslandPanel: NSPanel {
     private static func computePanelFrame(
         geometry: ActiveDisplayGeometry,
         bubble: BuddingBubble?,
+        expandedBubbleRowWidth: CGFloat,
         preferredDrawerWidth: CGFloat,
         preferredDrawerHeight: CGFloat,
         tightCollapsed: Bool
@@ -163,14 +179,17 @@ final class NotchIslandPanel: NSPanel {
         let centerX = CGFloat(geometry.notchMidX)
 
         if tightCollapsed {
-            // All three budding bubble classes (AI task, HUD, unread) now drop cleanly beneath the physical notch,
-            // so the collapsed panel NEVER extends horizontally into the right menu bar.
-            let halfWidth = max(CGFloat(geometry.notchWidth) * 0.5 + 26, 118)
-            let minX = max(screenMinX, centerX - halfWidth)
-            let maxX = min(screenMaxX, centerX + halfWidth)
+            // All budding bubbles drop cleanly beneath the physical notch; widen horizontally only
+            // while the multi-bubble stack is fanned out (menu bar bands left/right stay click-through).
+            let baseHalfWidth = max(CGFloat(geometry.notchWidth) * 0.5 + 26, 138)
+            let halfWidth = expandedBubbleRowWidth > 0
+                ? max(baseHalfWidth, expandedBubbleRowWidth * 0.5 + 32)
+                : baseHalfWidth
+            let minX = max(screenMinX + 8, centerX - halfWidth)
+            let maxX = min(screenMaxX - 8, centerX + halfWidth)
             let height: CGFloat = bubble == nil
                 ? CGFloat(geometry.barHeight) + 22
-                : CGFloat(geometry.barHeight) + 54
+                : CGFloat(geometry.barHeight) + 60
             return CGRect(x: minX, y: screenTopY - height, width: max(120, maxX - minX), height: height)
         }
 

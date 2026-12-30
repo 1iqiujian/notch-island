@@ -96,3 +96,30 @@ protocol TaskHookManaging {
     func setHookInstalled(_ installed: Bool, for source: TaskSource) -> Bool
     func terminalUsageSnippet() -> String
 }
+
+/// Optional per-source integration for resolving richer host-app session titles and focusing
+/// a specific conversation/thread when a task notification is clicked.
+/// Removing all implementations leaves Notch Island completely functional via generic app activation.
+protocol TaskSessionIntegrating: AnyObject {
+    var source: TaskSource { get }
+    func resolveSessionTitle(for task: TaskRecord) async -> String?
+    func focusSession(for task: TaskRecord) async -> Bool
+    /// Returns the task ID (e.g. `"agy:<conversationId>"`) currently open in the host app's active
+    /// window when that app is frontmost, or `nil` if inactive or unsupported.
+    func activeSessionTaskIDIfFrontmost() async -> String?
+}
+
+extension TaskSessionIntegrating {
+    func activeSessionTaskIDIfFrontmost() async -> String? { nil }
+}
+
+/// Lightweight off-main-thread system telemetry engine (CPU, Apple Silicon thermal sensors,
+/// Activity Monitor-aligned RAM, Disk usage, and Network throughput) plus foreground menu bar geometry.
+protocol SystemMonitoring: AnyObject {
+    var onSnapshot: (@MainActor (SystemMonitorSnapshot) -> Void)? { get set }
+    func start(enabledMetrics: Set<SystemMonitorMetric>)
+    func updateEnabledMetrics(_ metrics: Set<SystemMonitorMetric>)
+    func stop()
+    func measureForegroundMenuBarRightEdge(screenMinX: Double, notchMinX: Double) async -> Double?
+    func measureVisibleRightBarLeftEdge(notchMaxX: Double, screenMaxX: Double) -> Double?
+}

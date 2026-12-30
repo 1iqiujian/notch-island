@@ -148,6 +148,9 @@ public struct TaskRecord: Identifiable, Equatable, Sendable {
     public var deepLinkURL: String?
     public var appBundleID: String?
     public var isBubbleDismissed: Bool
+    /// Optional auto-dismiss deadline (e.g. brief 2.5s confirmation flash when the user is already
+    /// viewing the corresponding conversation). `nil` keeps the bubble persistent until clicked or dismissed.
+    public var bubbleExpiresAt: Date?
 
     public init(
         id: String,
@@ -162,7 +165,8 @@ public struct TaskRecord: Identifiable, Equatable, Sendable {
         sourcePID: Int32? = nil,
         deepLinkURL: String? = nil,
         appBundleID: String? = nil,
-        isBubbleDismissed: Bool = false
+        isBubbleDismissed: Bool = false,
+        bubbleExpiresAt: Date? = nil
     ) {
         self.id = id
         self.source = source
@@ -177,6 +181,7 @@ public struct TaskRecord: Identifiable, Equatable, Sendable {
         self.deepLinkURL = deepLinkURL
         self.appBundleID = appBundleID
         self.isBubbleDismissed = isBubbleDismissed
+        self.bubbleExpiresAt = bubbleExpiresAt
     }
 
     public var workspaceName: String? {
@@ -190,11 +195,92 @@ public struct TaskRecord: Identifiable, Equatable, Sendable {
         return source.defaultAppBundleID
     }
 
+    /// Compact pill text rendered inside a single task notification bubble:
+    /// `状态图标` (rendered beside text) + `来源前缀·裁剪标题` (e.g. `AGY·灵动岛标签页…`),
+    /// falling back to `AGY 完成` / `Codex 待确认` when no meaningful title is available.
+    public var compactBubbleText: String {
+        if let snippet = Self.croppedBubbleTitle(from: title, source: source) {
+            return "\(source.shortLabel)·\(snippet)"
+        }
+        switch status {
+        case .needsAttention: return "\(source.shortLabel) 待确认"
+        case .failed: return "\(source.shortLabel) 失败"
+        case .completed: return "\(source.shortLabel) 完成"
+        case .running: return "\(source.shortLabel) 运行中"
+        }
+    }
+
+    private static func croppedBubbleTitle(from rawTitle: String, source: TaskSource) -> String? {
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let genericFallbacks: Set<String> = [
+            "Antigravity 对话",
+            "Codex 会话",
+            "\(source.displayName) 任务",
+            "\(source.shortLabel) 任务"
+        ]
+        guard !genericFallbacks.contains(trimmed) else { return nil }
+
+        // If `composeTitle` joined `folder · prompt`, prefer the prompt/topic part when present
+        // so multiple tasks inside the same workspace don't all look identical.
+        let candidate: String
+        if let range = trimmed.range(of: " · ") {
+            let suffix = trimmed[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            let prefix = trimmed[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            candidate = suffix.isEmpty ? prefix : suffix
+        } else {
+            candidate = trimmed
+        }
+        guard !candidate.isEmpty else { return nil }
+
+        // Keep bubble compact (~152pt max width): allocate display-width units (CJK=2, ASCII=1).
+        let prefixUnits = displayWidthUnits(of: source.shortLabel) + 1
+        let maxTitleUnits = max(8, 17 - prefixUnits)
+        return truncateByDisplayWidth(candidate, maxUnits: maxTitleUnits)
+    }
+
+    private static func displayWidthUnits(of text: String) -> Int {
+        var total = 0
+        for scalar in text.unicodeScalars {
+            total += isWideScalar(scalar) ? 2 : 1
+        }
+        return total
+    }
+
+    private static func truncateByDisplayWidth(_ text: String, maxUnits: Int) -> String {
+        guard displayWidthUnits(of: text) > maxUnits else { return text }
+        let targetUnits = max(2, maxUnits - 1) // reserve 1 unit for "…"
+        var used = 0
+        var result = ""
+        for ch in text {
+            let w = ch.unicodeScalars.reduce(0) { $0 + (isWideScalar($1) ? 2 : 1) }
+            if used + w > targetUnits { break }
+            result.append(ch)
+            used += w
+        }
+        let cleaned = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleaned.isEmpty ? String(text.prefix(1)) : cleaned) + "…"
+    }
+
+    private static func isWideScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x1100...0x115F, 0x2E80...0x303E, 0x3041...0x33FF, 0x3400...0x4DBF,
+             0x4E00...0x9FFF, 0xA000...0xA4CF, 0xAC00...0xD7A3, 0xF900...0xFAFF,
+             0xFE10...0xFE6F, 0xFF00...0xFF60, 0xFFE0...0xFFE6, 0x1F300...0x1FAFF:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// True if this record should currently bud a visual capsule next to the physical notch.
-    /// Running tasks stay strictly silent; `needs_attention`, `failed`, and `completed` all persist
-    /// until clicked, dismissed directly, or superseded by a new `.running` turn.
+    /// Running tasks stay strictly silent; `needs_attention`, `failed`, and `completed` persist
+    /// until clicked, dismissed, auto-dismissed on session entry, or past an optional `bubbleExpiresAt`.
     public func isActionableForBubble(at now: Date = Date(), completedDwell: TimeInterval = .infinity) -> Bool {
         guard !isBubbleDismissed else { return false }
+        if let bubbleExpiresAt, now >= bubbleExpiresAt {
+            return false
+        }
         switch status {
         case .running:
             return false
@@ -317,9 +403,11 @@ public struct TaskStoreState: Equatable, Sendable {
             if payload.status == .needsAttention || payload.status == .failed || payload.status == .completed {
                 if statusChanged || payload.status == .needsAttention {
                     existing.isBubbleDismissed = false
+                    existing.bubbleExpiresAt = nil
                 }
             } else {
                 existing.isBubbleDismissed = false
+                existing.bubbleExpiresAt = nil
             }
 
             tasks[index] = existing
@@ -349,6 +437,39 @@ public struct TaskStoreState: Equatable, Sendable {
     public mutating func dismissBubble(for id: String) {
         guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
         tasks[index].isBubbleDismissed = true
+        tasks[index].bubbleExpiresAt = nil
+    }
+
+    /// Assigns (or clears) a transient auto-dismiss deadline for an active task bubble.
+    @discardableResult
+    public mutating func setBubbleExpiration(_ date: Date?, for id: String) -> Bool {
+        guard let index = tasks.firstIndex(where: { $0.id == id }),
+              !tasks[index].isBubbleDismissed,
+              tasks[index].status != .running
+        else { return false }
+        tasks[index].bubbleExpiresAt = date
+        return true
+    }
+
+    /// True if there is at least one persistent (non-expiring) actionable bubble for `source`.
+    public func hasPersistentActionableBubble(for source: TaskSource, at now: Date = Date()) -> Bool {
+        tasks.contains {
+            $0.source == source
+                && $0.bubbleExpiresAt == nil
+                && $0.isActionableForBubble(at: now)
+        }
+    }
+
+    /// Updates a task's title when an optional host-app integration resolves a cleaner session title
+    /// (for example, Antigravity's sidebar conversation title).
+    @discardableResult
+    public mutating func updateResolvedTitle(for id: String, title: String) -> Bool {
+        guard let cleaned = Self.cleanNonEmpty(title),
+              let index = tasks.firstIndex(where: { $0.id == id }),
+              tasks[index].title != cleaned
+        else { return false }
+        tasks[index].title = cleaned
+        return true
     }
 
     public mutating func dismissAllBubbles() {
@@ -401,36 +522,55 @@ public struct TaskStoreState: Equatable, Sendable {
         return changed
     }
 
+    /// Returns all actionable tasks eligible for notification bubbles, ranked by urgency then recency.
+    public func actionableBubbleTasks(
+        at now: Date = Date(),
+        completedDwell: TimeInterval = .infinity
+    ) -> [TaskRecord] {
+        tasks
+            .filter { $0.isActionableForBubble(at: now, completedDwell: completedDwell) }
+            .sorted { lhs, rhs in
+                if lhs.status.bubblePriority != rhs.status.bubblePriority {
+                    return lhs.status.bubblePriority > rhs.status.bubblePriority
+                }
+                if lhs.updatedAt != rhs.updatedAt {
+                    return lhs.updatedAt > rhs.updatedAt
+                }
+                return lhs.id < rhs.id
+            }
+    }
+
     /// Computes the active key-node budding bubble summary (`needs_attention > failed > recently completed`).
     /// Strictly returns `nil` when only `.running` tasks exist (silent-running policy).
     public func activeBubbleSummary(
         at now: Date = Date(),
         completedDwell: TimeInterval = defaultCompletedBubbleDwell
     ) -> TaskBubbleSummary? {
-        let actionable = tasks.filter { $0.isActionableForBubble(at: now, completedDwell: completedDwell) }
-        guard !actionable.isEmpty else { return nil }
-
-        let ranked = actionable.sorted { lhs, rhs in
-            if lhs.status.bubblePriority != rhs.status.bubblePriority {
-                return lhs.status.bubblePriority > rhs.status.bubblePriority
-            }
-            return lhs.updatedAt > rhs.updatedAt
-        }
+        let ranked = actionableBubbleTasks(at: now, completedDwell: completedDwell)
         guard let lead = ranked.first else { return nil }
         return TaskBubbleSummary(
             leadTask: lead,
-            attentionCount: actionable.count { $0.status == .needsAttention },
-            failedCount: actionable.count { $0.status == .failed },
-            completedCount: actionable.count { $0.status == .completed }
+            attentionCount: ranked.count { $0.status == .needsAttention },
+            failedCount: ranked.count { $0.status == .failed },
+            completedCount: ranked.count { $0.status == .completed }
         )
     }
 
-    /// Completed task bubbles persist until clicked or explicitly dismissed (no automatic timeout).
+    /// Earliest upcoming auto-dismiss deadline across active transient task bubbles, if any.
     public func nextBubbleExpirationDate(
         after now: Date = Date(),
         completedDwell: TimeInterval = .infinity
     ) -> Date? {
-        nil
+        tasks
+            .compactMap { task -> Date? in
+                guard !task.isBubbleDismissed,
+                      task.status != .running,
+                      let exp = task.bubbleExpiresAt,
+                      exp > now
+                else { return nil }
+                return exp
+            }
+            .min()
     }
 
     private static func sorted(_ items: [TaskRecord]) -> [TaskRecord] {

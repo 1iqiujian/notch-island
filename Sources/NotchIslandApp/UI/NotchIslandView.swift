@@ -110,6 +110,7 @@ struct NotchDrawerContentView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3.5)
                         .background(isSelected ? Color.white.opacity(0.15) : Color.clear, in: .capsule)
+                        .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
                 }
@@ -164,13 +165,35 @@ struct NotchDrawerContentView: View {
     }
 }
 
-/// Content rendered inside the pure-black liquid bubble that buds to the right of the physical notch.
-struct BuddingBubbleContentView: View {
+enum BubbleSlotKind: Equatable {
+    case hud(HUDEvent)
+    case task(TaskRecord)
+    case unread(UnreadAppBubbleItem)
+    case overflow(Int)
+}
+
+struct BubbleSlotRenderModel: Equatable {
+    let kind: BubbleSlotKind
+    let stackHiddenCount: Int
+    let showCloseButton: Bool
+    let isCloseHovered: Bool
+
+    static let placeholder = BubbleSlotRenderModel(
+        kind: .overflow(0),
+        stackHiddenCount: 0,
+        showCloseButton: false,
+        isCloseHovered: false
+    )
+}
+
+/// Content rendered inside an individual pure-black liquid bubble pill beneath the physical notch.
+struct BubbleSlotContentView: View {
     let controller: NotchIslandController
+    let model: BubbleSlotRenderModel
 
     var body: some View {
         Group {
-            switch controller.activeBuddingBubble {
+            switch model.kind {
             case .hud(let event):
                 HStack(spacing: 7) {
                     Image(systemName: event.symbolName)
@@ -199,9 +222,9 @@ struct BuddingBubbleContentView: View {
                 }
                 .padding(.horizontal, 10)
 
-            case .task(let summary):
+            case .task(let record):
                 HStack(spacing: 5.5) {
-                    switch summary.leadTask.status {
+                    switch record.status {
                     case .needsAttention:
                         Image(systemName: "exclamationmark.circle.fill")
                             .font(.system(size: 11.5, weight: .semibold))
@@ -219,33 +242,30 @@ struct BuddingBubbleContentView: View {
                             .fill(Color(red: 0.32, green: 0.65, blue: 1.0))
                             .frame(width: 7, height: 7)
                     }
-                    Text(summary.compactText)
+
+                    Text(record.compactBubbleText)
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.94))
                         .lineLimit(1)
+                        .truncationMode(.tail)
 
-                    if controller.isHoveringTaskBubble {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundStyle(controller.isHoveringTaskBubbleClose ? Color.white : Color.white.opacity(0.75))
-                            .frame(width: 15, height: 15)
-                            .background(
-                                Color.white.opacity(controller.isHoveringTaskBubbleClose ? 0.32 : 0.14),
-                                in: .circle
-                            )
-                            .transition(.scale(scale: 0.7).combined(with: .opacity))
+                    if model.stackHiddenCount > 0 {
+                        stackCountPill(model.stackHiddenCount)
+                    }
+
+                    if model.showCloseButton {
+                        closeGlyphButton(hovered: model.isCloseHovered)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: model.stackHiddenCount > 0 ? .leading : .center)
                 .padding(.leading, 9)
-                .padding(.trailing, controller.isHoveringTaskBubble ? 6 : 9)
-                .animation(.spring(response: 0.22, dampingFraction: 0.8), value: controller.isHoveringTaskBubble)
+                .padding(.trailing, (model.showCloseButton || model.stackHiddenCount > 0) ? 6 : 9)
+                .animation(.spring(response: 0.22, dampingFraction: 0.8), value: model.showCloseButton)
 
-            case .unread(let summary):
+            case .unread(let app):
                 HStack(spacing: 5) {
-                    if let leadID = summary.leadEntryID,
-                       let lead = controller.visibleEntries.first(where: { $0.id == leadID })
-                    {
-                        Image(nsImage: controller.icon(for: lead))
+                    if let appIcon = controller.icon(forEntryID: app.entryID) {
+                        Image(nsImage: appIcon)
                             .resizable()
                             .interpolation(.high)
                             .aspectRatio(contentMode: .fit)
@@ -257,7 +277,7 @@ struct BuddingBubbleContentView: View {
                             .frame(width: 7, height: 7)
                     }
 
-                    if let text = summary.totalBadge.displayText, !text.isEmpty {
+                    if let text = app.badge.displayText, !text.isEmpty {
                         Text(text)
                             .font(.system(size: 10.5, weight: .bold))
                             .monospacedDigit()
@@ -270,11 +290,30 @@ struct BuddingBubbleContentView: View {
                             .fill(Color(red: 0.96, green: 0.24, blue: 0.21))
                             .frame(width: 6.5, height: 6.5)
                     }
-                }
-                .padding(.horizontal, 8)
 
-            case nil:
-                Color.clear
+                    if model.stackHiddenCount > 0 {
+                        stackCountPill(model.stackHiddenCount)
+                    }
+
+                    if model.showCloseButton {
+                        closeGlyphButton(hovered: model.isCloseHovered)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: model.stackHiddenCount > 0 ? .leading : .center)
+                .padding(.leading, 8)
+                .padding(.trailing, (model.showCloseButton || model.stackHiddenCount > 0) ? 6 : 8)
+                .animation(.spring(response: 0.22, dampingFraction: 0.8), value: model.showCloseButton)
+
+            case .overflow(let count):
+                if count > 0 {
+                    Text("+\(count)")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(.horizontal, 8)
+                } else {
+                    Color.clear
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -299,9 +338,31 @@ struct BuddingBubbleContentView: View {
         .preferredColorScheme(.dark)
     }
 
+    private func closeGlyphButton(hovered: Bool) -> some View {
+        Image(systemName: "xmark")
+            .font(.system(size: 8, weight: .bold))
+            .foregroundStyle(hovered ? Color.white : Color.white.opacity(0.75))
+            .frame(width: 15, height: 15)
+            .background(
+                Color.white.opacity(hovered ? 0.34 : 0.15),
+                in: .circle
+            )
+            .transition(.scale(scale: 0.7).combined(with: .opacity))
+    }
+
+    private func stackCountPill(_ count: Int) -> some View {
+        Text("+\(count)")
+            .font(.system(size: 9.5, weight: .bold))
+            .monospacedDigit()
+            .foregroundStyle(.white.opacity(0.9))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(Color.white.opacity(0.16), in: .capsule)
+    }
+
     private var taskAuraColor: Color? {
-        guard case .task(let summary) = controller.activeBuddingBubble else { return nil }
-        switch summary.leadTask.status {
+        guard case .task(let record) = model.kind else { return nil }
+        switch record.status {
         case .needsAttention: return Color(red: 1.0, green: 0.64, blue: 0.08)
         case .failed: return Color(red: 1.0, green: 0.29, blue: 0.25)
         case .completed: return Color(red: 0.19, green: 0.85, blue: 0.36)

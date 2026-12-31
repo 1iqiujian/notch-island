@@ -412,3 +412,111 @@ public enum StatusDiscoveryMerger {
         return merged
     }
 }
+
+/// Pure front-to-back window classifier for deciding whether a global click outside the visible
+/// Notch Island drawer landed on an associated menu/popover (keep open) or truly outside (collapse).
+public struct ScreenWindowHit: Equatable, Sendable {
+    public let windowNumber: Int
+    public let ownerPID: Int32
+    public let ownerAppBundlePath: String?
+    public let ownerName: String?
+    public let layer: Int
+    public let width: Double
+    public let height: Double
+    public let alpha: Double
+
+    public init(
+        windowNumber: Int,
+        ownerPID: Int32,
+        ownerAppBundlePath: String? = nil,
+        ownerName: String? = nil,
+        layer: Int,
+        width: Double,
+        height: Double,
+        alpha: Double = 1.0
+    ) {
+        self.windowNumber = windowNumber
+        self.ownerPID = ownerPID
+        self.ownerAppBundlePath = AppBundlePath.enclosingAppPath(ownerAppBundlePath)
+        self.ownerName = ownerName
+        self.layer = layer
+        self.width = width
+        self.height = height
+        self.alpha = alpha
+    }
+}
+
+public enum OutsideClickClassifier {
+    /// Returns `true` when the click hit a menu or floating popover belonging to Notch Island or
+    /// the last triggered status-bar item, so the drawer should remain open.
+    public static func shouldKeepDrawerOpen(
+        windowsUnderPoint: [ScreenWindowHit],
+        ownPID: Int32,
+        ignoredOwnWindowNumbers: Set<Int>,
+        triggeredPID: Int32?,
+        triggeredAppBundlePath: String?,
+        screenWidth: Double,
+        screenHeight: Double
+    ) -> Bool {
+        let normalizedTriggeredPath = AppBundlePath.enclosingAppPath(triggeredAppBundlePath)
+
+        for window in windowsUnderPoint {
+            guard window.alpha > 0, window.width > 0, window.height > 0 else { continue }
+
+            // Skip Notch Island's own oversized transparent canvas (and suppressed monitor window):
+            // interactive hits inside the visible drawer are already handled before this classifier.
+            if window.ownerPID == ownPID && ignoredOwnWindowNumbers.contains(window.windowNumber) {
+                continue
+            }
+
+            // Skip macOS Dock's full-screen transparent layer-20 overlay so floating popovers
+            // underneath (e.g. NSWindow.Level.floating == 3) are still inspected accurately.
+            if window.layer == 20,
+               window.width >= screenWidth * 0.9,
+               window.height >= screenHeight * 0.9
+            {
+                continue
+            }
+
+            // Any other visible Notch Island window (mirrored NSMenu, context menu, onboarding, detail popover).
+            if window.ownerPID == ownPID {
+                return true
+            }
+
+            // Native macOS popup / context menus (kCGPopUpMenuWindowLevel = 101) extending outside the drawer.
+            if window.layer >= 100 {
+                return true
+            }
+
+            // Top menu bar backdrop (Window Server layer 24) or ordinary menu bar icon strip (layer 25, <= 46pt):
+            // clicking outside the drawer on the top bar counts as an outside click.
+            if window.layer == 24 && window.height <= 46 {
+                return false
+            }
+            if window.layer == 25 && window.height <= 46 {
+                return false
+            }
+
+            // Floating popover / auxiliary panel belonging to the status entry just triggered from the drawer.
+            let isTriggeredOwner: Bool = {
+                if let triggeredPID, window.ownerPID == triggeredPID { return true }
+                if let normalizedTriggeredPath,
+                   let winPath = window.ownerAppBundlePath,
+                   winPath == normalizedTriggeredPath
+                {
+                    return true
+                }
+                return false
+            }()
+
+            if isTriggeredOwner && window.layer > 0 {
+                return true
+            }
+
+            // First real non-menu window (e.g. normal layer-0 app window or desktop) -> genuine outside click.
+            return false
+        }
+
+        return false
+    }
+}

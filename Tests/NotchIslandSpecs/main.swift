@@ -678,6 +678,111 @@ struct NotchIslandSpecsRunner {
               && !larkHelperEntry.matchesApplication(bundlePath: "/Applications/WeChat.app", bundleIdentifier: "com.tencent.xinWeChat")
               && liveAlpha.matchesApplication(bundlePath: nil, bundleIdentifier: "com.example.alpha"))
 
+        // Outside-click classifier specs (transparent canvas passthrough, Dock layer-20, popovers & menus)
+        let ownPID: Int32 = 8000
+        let islandWinNum = 9001
+        let ownCanvas = ScreenWindowHit(windowNumber: islandWinNum, ownerPID: ownPID, layer: 27, width: 660, height: 360)
+        let ownMenu = ScreenWindowHit(windowNumber: 9002, ownerPID: ownPID, layer: 101, width: 220, height: 280)
+        let dockOverlay = ScreenWindowHit(windowNumber: 200, ownerPID: 25614, ownerName: "Dock", layer: 20, width: 1512, height: 982)
+        let wonderBoxPopover = ScreenWindowHit(
+            windowNumber: 301, ownerPID: 57962, ownerAppBundlePath: "/Applications/WonderBox.app",
+            layer: 3, width: 340, height: 420
+        )
+        let wonderBoxMain = ScreenWindowHit(
+            windowNumber: 302, ownerPID: 57962, ownerAppBundlePath: "/Applications/WonderBox.app",
+            layer: 0, width: 960, height: 700
+        )
+        let larkMainPopover = ScreenWindowHit(
+            windowNumber: 303, ownerPID: 2047, ownerAppBundlePath: "/Applications/Lark.app",
+            layer: 8, width: 280, height: 320
+        )
+        let nativePopupMenu = ScreenWindowHit(windowNumber: 304, ownerPID: 9999, layer: 101, width: 200, height: 240)
+        let topMenuBarStrip = ScreenWindowHit(windowNumber: 305, ownerPID: 25079, ownerName: "Window Server", layer: 24, width: 1512, height: 33)
+
+        check("Click inside transparent padding of island canvas over a normal app window collapses the drawer",
+              !OutsideClickClassifier.shouldKeepDrawerOpen(
+                  windowsUnderPoint: [ownCanvas, dockOverlay, wonderBoxMain],
+                  ownPID: ownPID,
+                  ignoredOwnWindowNumbers: [islandWinNum],
+                  triggeredPID: 57962,
+                  triggeredAppBundlePath: "/Applications/WonderBox.app",
+                  screenWidth: 1512,
+                  screenHeight: 982
+              ))
+        check("Click inside triggered app's floating popover underneath Dock layer-20 keeps the drawer open",
+              OutsideClickClassifier.shouldKeepDrawerOpen(
+                  windowsUnderPoint: [ownCanvas, dockOverlay, wonderBoxPopover, wonderBoxMain],
+                  ownPID: ownPID,
+                  ignoredOwnWindowNumbers: [islandWinNum],
+                  triggeredPID: 57962,
+                  triggeredAppBundlePath: "/Applications/WonderBox.app",
+                  screenWidth: 1512,
+                  screenHeight: 982
+              ))
+        check("Click inside helper-matched app popover or native popup menu extending outside the drawer keeps it open",
+              OutsideClickClassifier.shouldKeepDrawerOpen(
+                  windowsUnderPoint: [dockOverlay, larkMainPopover],
+                  ownPID: ownPID,
+                  ignoredOwnWindowNumbers: [islandWinNum],
+                  triggeredPID: 2190,
+                  triggeredAppBundlePath: "/Applications/Lark.app/Contents/Frameworks/Helpers/Lark Helper.app",
+                  screenWidth: 1512,
+                  screenHeight: 982
+              )
+              && OutsideClickClassifier.shouldKeepDrawerOpen(
+                  windowsUnderPoint: [nativePopupMenu, wonderBoxMain],
+                  ownPID: ownPID,
+                  ignoredOwnWindowNumbers: [islandWinNum],
+                  triggeredPID: nil,
+                  triggeredAppBundlePath: nil,
+                  screenWidth: 1512,
+                  screenHeight: 982
+              )
+              && OutsideClickClassifier.shouldKeepDrawerOpen(
+                  windowsUnderPoint: [ownMenu, wonderBoxMain],
+                  ownPID: ownPID,
+                  ignoredOwnWindowNumbers: [islandWinNum],
+                  triggeredPID: nil,
+                  triggeredAppBundlePath: nil,
+                  screenWidth: 1512,
+                  screenHeight: 982
+              ))
+        check("Click on empty top menu bar outside the drawer collapses the drawer",
+              !OutsideClickClassifier.shouldKeepDrawerOpen(
+                  windowsUnderPoint: [topMenuBarStrip],
+                  ownPID: ownPID,
+                  ignoredOwnWindowNumbers: [islandWinNum],
+                  triggeredPID: nil,
+                  triggeredAppBundlePath: nil,
+                  screenWidth: 1512,
+                  screenHeight: 982
+              ))
+
+        // Dual closed-body C2 liquid SDF fission & coalescence specs (System Monitor capsule <-> detail card)
+        let dualSolver = DualLiquidFieldSolver()
+        let fusedDual = dualSolver.solve(DualLiquidFieldParams(
+            topCenterX: 160, topCenterY: 16.5, topHalfWidth: 92, topHalfHeight: 13, topRadius: 13,
+            bottomCenterX: 160, bottomCenterY: 84, bottomHalfWidth: 112, bottomHalfHeight: 52, bottomRadius: 15,
+            smoothRadius: 19.0, neckCenterX: 160, neckFocus: 66
+        ))
+        let splitDual = dualSolver.solve(DualLiquidFieldParams(
+            topCenterX: 160, topCenterY: 16.5, topHalfWidth: 92, topHalfHeight: 13, topRadius: 13,
+            bottomCenterX: 170, bottomCenterY: 145, bottomHalfWidth: 146, bottomHalfHeight: 105, bottomRadius: 16,
+            smoothRadius: 6.0, neckCenterX: 160, neckFocus: 66
+        ))
+        let fusedTopY = fusedDual.unifiedLoop?.map(\.y).min() ?? 999
+        let fusedBotY = fusedDual.unifiedLoop?.map(\.y).max() ?? 0
+        let splitTopMaxY = splitDual.topLoop?.map(\.y).max() ?? 999
+        let splitBotMinY = splitDual.bottomLoop?.map(\.y).min() ?? 0
+        check("Dual liquid SDF fuses capsule underside without bulging the top edge and splits cleanly past the saddle",
+              fusedDual.isConnected
+              && (fusedDual.unifiedLoop?.count ?? 0) >= 24
+              && abs(fusedTopY - 3.5) < 0.25 && fusedBotY > 130.0
+              && !splitDual.isConnected
+              && (splitDual.topLoop?.count ?? 0) >= 16
+              && (splitDual.bottomLoop?.count ?? 0) >= 20
+              && splitTopMaxY < splitBotMinY)
+
         print("NotchIslandSpecs: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

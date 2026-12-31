@@ -1189,6 +1189,13 @@ final class LiquidNotchCanvasView: NSView {
         return nil
     }
 
+    func containsInteractivePoint(atScreenPoint appKitPoint: NSPoint) -> Bool {
+        guard let window else { return false }
+        let windowPoint = window.convertPoint(fromScreen: appKitPoint)
+        let local = convert(windowPoint, from: nil)
+        return liveNotchHitRect.contains(local) || bubbleSlotIndex(at: local) != nil
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
         if bubbleSlotIndex(at: local) != nil {

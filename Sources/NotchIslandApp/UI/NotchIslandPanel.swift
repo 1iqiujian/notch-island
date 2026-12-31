@@ -44,6 +44,11 @@ final class NotchIslandPanel: NSPanel {
         ignoresMouseEvents = enabled
     }
 
+    func containsInteractivePoint(atScreenPoint appKitPoint: NSPoint) -> Bool {
+        guard isVisible, !ignoresMouseEvents else { return false }
+        return canvasView.containsInteractivePoint(atScreenPoint: appKitPoint)
+    }
+
     override func cancelOperation(_ sender: Any?) {
         controller?.handleCancelOperation()
     }

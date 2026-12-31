@@ -279,31 +279,13 @@ struct SystemMonitorDetailView: View {
             height: Self.preferredHeight(hasFeedback: feedback != nil),
             alignment: .top
         )
-        .background {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.black.opacity(0.95))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.06), Color.white.opacity(0.015)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                }
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.32), Color.white.opacity(0.14), Color.white.opacity(0.10)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 1
-                        )
-                }
-        }
+        .background(
+            LinearGradient(
+                colors: [Color.white.opacity(0.055), Color.white.opacity(0.012)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
         .preferredColorScheme(.dark)
     }
 

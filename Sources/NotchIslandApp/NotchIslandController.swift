@@ -342,9 +342,13 @@ final class NotchIslandController {
     @ObservationIgnored private var permissionPollTask: Task<Void, Never>?
     @ObservationIgnored private var entryActionTask: Task<Void, Never>?
     @ObservationIgnored private var temporarySeparatorRestoreTask: Task<Void, Never>?
+    @ObservationIgnored private var separatorBoundaryRecoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var isTemporarySeparatorRevealed = false
+    @ObservationIgnored private var temporarySeparatorRevealPID: pid_t?
     @ObservationIgnored private var relaunchHintDismissTask: Task<Void, Never>?
     @ObservationIgnored private var outsideClickMonitor: Any?
     @ObservationIgnored private var lastTriggeredEntryPID: pid_t?
+    @ObservationIgnored private var lastTriggeredEntryAppBundlePath: String?
     @ObservationIgnored private var ignoreOutsideClickUntil: ContinuousClock.Instant?
     @ObservationIgnored private var mirroredMenu: NSMenu?
     @ObservationIgnored private var unreadNotificationTracker: [String: (badge: NotificationBadge, updatedAt: Date)] = [:]
@@ -450,11 +454,15 @@ final class NotchIslandController {
         separatorService.start { [weak self] in
             guard let self else { return }
             let previousBoundary = self.cachedSeparatorRightX
+            let previousVisibleLeft = self.cachedVisibleRightBarLeftEdge
             self.refreshSeparatorBoundaryCache()
-            if self.cachedSeparatorRightX != previousBoundary {
+            if self.cachedSeparatorRightX != previousBoundary || self.cachedVisibleRightBarLeftEdge != previousVisibleLeft {
                 self.refreshBadgesAsync()
                 self.syncSystemMonitorWindow()
             }
+            // ControlCenter takes ~150-220ms after `statusItem.length = 10_000` to push hidden items
+            // off-screen; schedule a brief settle re-check so System Monitor space checks never stay stale.
+            self.scheduleSeparatorBoundaryRecovery()
         }
         refreshHookInstallStatus()
         taskServer.start()
@@ -495,6 +503,11 @@ final class NotchIslandController {
         copyResetTask?.cancel()
         fullscreenPeekTask?.cancel()
         temporarySeparatorRestoreTask?.cancel()
+        temporarySeparatorRestoreTask = nil
+        separatorBoundaryRecoveryTask?.cancel()
+        separatorBoundaryRecoveryTask = nil
+        isTemporarySeparatorRevealed = false
+        temporarySeparatorRevealPID = nil
         relaunchHintDismissTask?.cancel()
         discoveryTask?.cancel()
         cancelAllPIDProbeTasks()
@@ -526,6 +539,9 @@ final class NotchIslandController {
     // MARK: - Native Menu Bar Separator
 
     private func refreshSeparatorBoundaryCache() {
+        // Never overwrite steady-state right-bar bounds while our separator is temporarily narrowed
+        // to reveal a hidden popover—doing so would poison System Monitor space checks.
+        guard !isTemporarySeparatorRevealed else { return }
         let rightX = separatorService.currentSeparatorFrame().map { Double($0.maxX) }
         if cachedSeparatorRightX != rightX {
             cachedSeparatorRightX = rightX
@@ -1033,6 +1049,15 @@ final class NotchIslandController {
             cancelAllPIDProbeTasks()
             expandedMenuBarWatchTask?.cancel()
             expandedMenuBarWatchTask = nil
+            temporarySeparatorRestoreTask?.cancel()
+            temporarySeparatorRestoreTask = nil
+            separatorBoundaryRecoveryTask?.cancel()
+            separatorBoundaryRecoveryTask = nil
+            if isTemporarySeparatorRevealed {
+                isTemporarySeparatorRevealed = false
+                temporarySeparatorRevealPID = nil
+                separatorService.setHidingLeftItems(true)
+            }
             rightBarBoundaryFollowUpTask?.cancel()
             rightBarBoundaryFollowUpTask = nil
             badgeMonitorTask?.cancel()
@@ -1129,10 +1154,22 @@ final class NotchIslandController {
         stopOutsideClickMonitor()
         mirroredMenu?.cancelTracking()
         statusService.restoreTemporaryReveal()
+        lastTriggeredEntryPID = nil
+        lastTriggeredEntryAppBundlePath = nil
         activeDraggedEntryID = nil
         draftRightBarIDs = nil
         draftIslandIDs = nil
         islandState = .collapsed
+        if isTemporarySeparatorRevealed {
+            let stillShowingPopover = temporarySeparatorRevealPID.map {
+                Self.hasOnScreenPopoverWindow(pid: $0)
+            } ?? false
+            if !stillShowingPopover {
+                restoreTemporarySeparatorIfNeeded()
+            }
+        } else {
+            refreshSeparatorBoundaryCache()
+        }
         updateExpandedMenuBarWatcherIfNeeded()
         updateTaskClockIfNeeded()
         syncWindows()
@@ -1356,35 +1393,72 @@ final class NotchIslandController {
               !isShelfDragOutActive
         else { return }
         if let until = ignoreOutsideClickUntil, ContinuousClock.now < until { return }
-        if let islandPanel, islandPanel.frame.contains(appKitPoint) { return }
+        if let islandPanel, islandPanel.containsInteractivePoint(atScreenPoint: appKitPoint) { return }
         if isClickOnMenuOrTriggeredPopover(appKitPoint: appKitPoint) { return }
         collapseNow()
     }
 
     private func isClickOnMenuOrTriggeredPopover(appKitPoint: NSPoint) -> Bool {
-        let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+        let primaryBounds = CGDisplayBounds(CGMainDisplayID())
+        let primaryHeight = primaryBounds.height
         let quartzPoint = CGPoint(x: appKitPoint.x, y: primaryHeight - appKitPoint.y)
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
         let ownPID = ProcessInfo.processInfo.processIdentifier
 
+        var ignoredOwnWindows: Set<Int> = []
+        if let islandPanel {
+            ignoredOwnWindows.insert(islandPanel.windowNumber)
+        }
+        if let systemMonitorPanel, !systemMonitorPanel.containsPointInSelfOrDetail(appKitPoint) {
+            ignoredOwnWindows.insert(systemMonitorPanel.windowNumber)
+        }
+
+        var hits: [ScreenWindowHit] = []
+        var bundlePathsByPID: [pid_t: String?] = [:]
         for window in windows {
             guard let boundsDict = window[kCGWindowBounds as String] as? [String: CGFloat],
                   let x = boundsDict["X"], let y = boundsDict["Y"],
                   let w = boundsDict["Width"], let h = boundsDict["Height"],
-                  w > 0, h > 0,
-                  (window[kCGWindowAlpha as String] as? Double ?? 1) > 0
+                  w > 0, h > 0
             else { continue }
+            let alpha = window[kCGWindowAlpha as String] as? Double ?? 1
+            guard alpha > 0 else { continue }
             let rect = CGRect(x: x, y: y, width: w, height: h)
             guard rect.contains(quartzPoint) else { continue }
             let pid = window[kCGWindowOwnerPID as String] as? pid_t ?? -1
-            if pid == ownPID { return true }
+            let winNum = window[kCGWindowNumber as String] as? Int ?? -1
             let layer = window[kCGWindowLayer as String] as? Int ?? 0
-            if layer >= 24 { return true }
-            if let triggeredPID = lastTriggeredEntryPID, pid == triggeredPID, layer > 0 { return true }
-            return false
+            let ownerName = window[kCGWindowOwnerName as String] as? String
+            let appPath: String?
+            if let cached = bundlePathsByPID[pid] {
+                appPath = cached
+            } else {
+                let resolved = pid > 0 ? NSRunningApplication(processIdentifier: pid)?.bundleURL?.path : nil
+                bundlePathsByPID[pid] = resolved
+                appPath = resolved
+            }
+            hits.append(ScreenWindowHit(
+                windowNumber: winNum,
+                ownerPID: pid,
+                ownerAppBundlePath: appPath,
+                ownerName: ownerName,
+                layer: layer,
+                width: Double(w),
+                height: Double(h),
+                alpha: alpha
+            ))
         }
-        return false
+
+        return OutsideClickClassifier.shouldKeepDrawerOpen(
+            windowsUnderPoint: hits,
+            ownPID: ownPID,
+            ignoredOwnWindowNumbers: ignoredOwnWindows,
+            triggeredPID: lastTriggeredEntryPID,
+            triggeredAppBundlePath: lastTriggeredEntryAppBundlePath,
+            screenWidth: activeDisplay.screenFrame.width,
+            screenHeight: activeDisplay.screenFrame.height
+        )
     }
 
     // MARK: - Settings & Accessibility-Only Permission Onboarding
@@ -1675,7 +1749,11 @@ final class NotchIslandController {
                 guard !Task.isCancelled else { return }
                 if current != lastSignature {
                     lastSignature = current
-                    if !self.isMovingTopBarEntry && self.entryActionTask == nil && !self.isRefreshing {
+                    if !self.isMovingTopBarEntry
+                        && !self.isTemporarySeparatorRevealed
+                        && self.entryActionTask == nil
+                        && !self.isRefreshing
+                    {
                         self.refreshEntriesAsync()
                     }
                 }
@@ -1759,10 +1837,14 @@ final class NotchIslandController {
     private func triggerSeparatorHiddenPopover(for entry: StatusEntry) async -> TriggerOutcome {
         temporarySeparatorRestoreTask?.cancel()
         temporarySeparatorRestoreTask = nil
+        separatorBoundaryRecoveryTask?.cancel()
+        separatorBoundaryRecoveryTask = nil
+        isTemporarySeparatorRevealed = true
+        temporarySeparatorRevealPID = entry.pid
         separatorService.setHidingLeftItems(false)
         try? await Task.sleep(for: .milliseconds(160))
         guard !Task.isCancelled else {
-            separatorService.setHidingLeftItems(true)
+            restoreTemporarySeparatorIfNeeded()
             return .entryNotFound
         }
         islandPanel?.setTemporarilyClickThrough(true)
@@ -1781,7 +1863,7 @@ final class NotchIslandController {
             var sawWindow = false
             while clock.now < deadline {
                 do {
-                    try await clock.sleep(for: .milliseconds(350))
+                    try await clock.sleep(for: .milliseconds(200))
                 } catch {
                     return
                 }
@@ -1794,8 +1876,41 @@ final class NotchIslandController {
                 }
             }
             guard !Task.isCancelled, let self else { return }
-            self.separatorService.setHidingLeftItems(true)
-            self.temporarySeparatorRestoreTask = nil
+            self.restoreTemporarySeparatorIfNeeded()
+        }
+    }
+
+    private func restoreTemporarySeparatorIfNeeded() {
+        temporarySeparatorRestoreTask?.cancel()
+        temporarySeparatorRestoreTask = nil
+        temporarySeparatorRevealPID = nil
+        guard isTemporarySeparatorRevealed else { return }
+        isTemporarySeparatorRevealed = false
+        separatorService.setHidingLeftItems(true)
+        scheduleSeparatorBoundaryRecovery()
+    }
+
+    /// Re-measures the native right bar after macOS ControlCenter finishes expanding the separator
+    /// back to `10_000pt` so the System Monitor capsule reappears reliably with accurate space checks.
+    private func scheduleSeparatorBoundaryRecovery() {
+        separatorBoundaryRecoveryTask?.cancel()
+        separatorBoundaryRecoveryTask = Task { [weak self] in
+            let clock = ContinuousClock()
+            for (index, delayMs) in [220, 330].enumerated() {
+                do {
+                    try await clock.sleep(for: .milliseconds(delayMs))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self, !self.isTerminating, !self.isSystemAsleep else { return }
+                guard !self.isTemporarySeparatorRevealed else { return }
+                self.refreshSeparatorBoundaryCache()
+                self.syncSystemMonitorWindow()
+                if index == 1 && self.islandState.isExpanded && !self.isRefreshing {
+                    self.refreshEntriesAsync()
+                }
+            }
+            self?.separatorBoundaryRecoveryTask = nil
         }
     }
 
@@ -1804,9 +1919,11 @@ final class NotchIslandController {
             as? [[String: Any]] ?? []
         return windows.contains { window in
             guard window[kCGWindowOwnerPID as String] as? pid_t == pid,
-                  let layer = window[kCGWindowLayer as String] as? Int, (1...102).contains(layer), layer != 25,
+                  let layer = window[kCGWindowLayer as String] as? Int, (1...102).contains(layer),
                   let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
-                  (bounds["Width"] ?? 0) >= 24, (bounds["Height"] ?? 0) >= 20,
+                  let width = bounds["Width"], let height = bounds["Height"],
+                  (layer != 25 || height > 46),
+                  width >= 24, height >= 20,
                   (window[kCGWindowAlpha as String] as? Double ?? 1) > 0
             else { return false }
             return true
@@ -1963,6 +2080,7 @@ final class NotchIslandController {
         statusService.restoreTemporaryReveal()
         guard entryActionTask == nil else { return }
         lastTriggeredEntryPID = entry.pid
+        lastTriggeredEntryAppBundlePath = entry.appBundlePath
         ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(350)
         entryActionTask = Task { [weak self, statusService] in
             defer {

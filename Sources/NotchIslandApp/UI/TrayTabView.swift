@@ -31,7 +31,7 @@ struct TrayTabView: View {
             preferencesView
         } else if !controller.isAccessibilityTrusted {
             missingAccessibilityHintView
-        } else if controller.visibleEntries.isEmpty {
+        } else if controller.visibleEntries.isEmpty && !(controller.isTrayManageMode && !controller.hiddenEntries.isEmpty) {
             emptyStateView
         } else {
             VStack(spacing: 6) {
@@ -41,7 +41,16 @@ struct TrayTabView: View {
                     relaunchHintBanner(message: hint.message)
                 }
 
+                if controller.shouldShowScreenCaptureBanner {
+                    screenCaptureHintBanner
+                }
+
                 islandTrayZone
+
+                if controller.isTrayManageMode {
+                    manageActionBar
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .onChange(of: controller.isGridDragging) { _, dragging in
@@ -193,11 +202,46 @@ struct TrayTabView: View {
         .padding(.horizontal, 20)
     }
 
+    private var screenCaptureHintBanner: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "sparkles.rectangle.stack")
+                .font(.system(size: 10.5))
+                .foregroundStyle(Color.accentColor)
+            Text("授权「屏幕录制」可还原真实状态栏图标与实时开关态")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.white.opacity(0.84))
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            Button("去授权") {
+                controller.presentPermissionOnboarding()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(Color.accentColor.opacity(0.70), in: .capsule)
+
+            Button {
+                controller.dismissScreenCaptureBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 24)
+        .background(Color.white.opacity(0.06), in: .rect(cornerRadius: 8))
+        .padding(.horizontal, 20)
+    }
+
     private var islandTrayZone: some View {
-        let tuckedEntries = controller.displayedIslandEntries
+        let tuckedEntries = controller.trayGridEntries
         return ScrollView {
             if tuckedEntries.isEmpty {
-                Text("拖回此处从右栏收进灵动岛")
+                Text(controller.isTrayManageMode ? "暂无收纳中的图标" : "拖回此处从右栏收进灵动岛")
                     .font(.system(size: 11))
                     .foregroundStyle(Color.white.opacity(isIslandZoneTargeted ? 0.72 : 0.36))
                     .frame(maxWidth: .infinity, minHeight: Self.slotHeight)
@@ -243,6 +287,105 @@ struct TrayTabView: View {
         )
     }
 
+    private var manageActionBar: some View {
+        let selectedCount = controller.selectedManageEntryIDs.count
+        let totalCount = controller.allManageableEntryIDs.count
+        let hasSelection = selectedCount > 0
+
+        return HStack(spacing: 5) {
+            Text(hasSelection ? "已选 \(selectedCount)" : "点击多选")
+                .font(.system(size: 10, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(.white.opacity(hasSelection ? 0.90 : 0.56))
+                .lineLimit(1)
+
+            if totalCount > 0 {
+                Button(selectedCount == totalCount ? "清空" : "全选") {
+                    if selectedCount == totalCount {
+                        controller.clearManageSelection()
+                    } else {
+                        controller.selectAllManageEntries()
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.74))
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 2.5)
+                .background(Color.white.opacity(0.09), in: .capsule)
+            }
+
+            Spacer(minLength: 4)
+
+            manageBarPill(
+                controller.batchMuteWillMute ? "静音红点" : "恢复红点",
+                enabled: hasSelection
+            ) {
+                controller.batchToggleSelectedBadgeMute()
+            }
+
+            manageBarPill(
+                controller.batchHideWillHide ? "隐藏" : "恢复显示",
+                enabled: hasSelection
+            ) {
+                controller.batchToggleSelectedHidden()
+            }
+
+            manageBarPill(
+                "退出",
+                enabled: hasSelection,
+                destructive: true
+            ) {
+                controller.batchQuitSelectedEntries()
+            }
+
+            Button("完成") {
+                controller.exitTrayManageMode()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color.accentColor.opacity(0.85), in: .capsule)
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 32)
+        .background(Color.white.opacity(0.06), in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.75)
+        )
+        .padding(.horizontal, 20)
+    }
+
+    private func manageBarPill(
+        _ title: String,
+        enabled: Bool,
+        destructive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(
+                    destructive
+                        ? Color(red: 1.0, green: 0.44, blue: 0.40).opacity(enabled ? 0.96 : 0.32)
+                        : Color.white.opacity(enabled ? 0.88 : 0.30)
+                )
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    destructive
+                        ? Color.red.opacity(enabled ? 0.16 : 0.05)
+                        : Color.white.opacity(enabled ? 0.11 : 0.04),
+                    in: .capsule
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+
     private var missingAccessibilityHintView: some View {
         HStack(spacing: 10) {
             Image(systemName: "hand.raised.fill")
@@ -272,6 +415,19 @@ struct TrayTabView: View {
                 ProgressView()
                     .controlSize(.small)
                     .tint(.white)
+            } else if !controller.hiddenEntries.isEmpty {
+                Text("已隐藏 \(controller.hiddenEntries.count) 个状态栏图标")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color.white.opacity(0.58))
+                Button("管理恢复") {
+                    controller.toggleTrayManageMode()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .background(Color.accentColor.opacity(0.6), in: .capsule)
             } else {
                 Text("暂无发现的状态栏图标")
                     .font(.system(size: 11.5))
@@ -529,30 +685,54 @@ private struct UnifiedStatusSlotCell: View {
     var body: some View {
         // Items already pinned to the native right bar display their own macOS badge natively;
         // only show unread badges on icons tucked inside Notch Island.
-        let badge = isOnRightBar ? .none : controller.notificationBadge(for: entry)
+        let isManageMode = controller.isTrayManageMode
+        let isSelected = isManageMode && controller.selectedManageEntryIDs.contains(entry.id)
+        let isHidden = controller.state.hiddenIDs.contains(entry.id)
+        let isMuted = controller.state.isBadgeMuted(entry.id)
+        let badge = (isOnRightBar || isManageMode) ? .none : controller.notificationBadge(for: entry)
         let isBeingDragged = controller.activeDraggedEntryID == entry.id
         let cellHeight: CGFloat = isOnRightBar ? 30 : TrayTabView.slotHeight
+        let capturedIcon = controller.capturedStatusIcon(for: entry)
 
         AnchoredStatusEntryButton(entry: entry, controller: controller) {
             ZStack {
-                HStack(spacing: 4) {
-                    Image(nsImage: controller.icon(for: entry))
+                if let capturedIcon {
+                    let targetHeight: CGFloat = isOnRightBar ? 22 : 24
+                    let ratioWidth = capturedIcon.size.height > 0
+                        ? (capturedIcon.size.width / capturedIcon.size.height) * targetHeight
+                        : targetHeight
+                    let displayWidth = min(110, max(24, ratioWidth))
+                    Image(nsImage: capturedIcon)
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
-                        .frame(width: isOnRightBar ? 21 : 24, height: isOnRightBar ? 21 : 24)
-                        .scaleEffect(isHovered && !isBeingDragged ? 1.09 : 1.0)
+                        .frame(width: displayWidth, height: targetHeight)
+                        .opacity(isHidden ? 0.42 : 1.0)
+                        .scaleEffect(isHovered && !isBeingDragged ? 1.08 : 1.0)
                         .animation(.spring(response: 0.22, dampingFraction: 0.65), value: isHovered)
+                        .padding(.horizontal, 5)
+                        .frame(minWidth: cellHeight)
+                } else {
+                    HStack(spacing: 4) {
+                        Image(nsImage: controller.icon(for: entry))
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: isOnRightBar ? 21 : 24, height: isOnRightBar ? 21 : 24)
+                            .opacity(isHidden ? 0.42 : 1.0)
+                            .scaleEffect(isHovered && !isBeingDragged ? 1.09 : 1.0)
+                            .animation(.spring(response: 0.22, dampingFraction: 0.65), value: isHovered)
 
-                    if let text = entry.badgeText, !text.isEmpty {
-                        Text(text)
-                            .font(.system(size: isOnRightBar ? 10 : 10.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.86))
-                            .lineLimit(1)
+                        if let text = entry.badgeText, !text.isEmpty {
+                            Text(text)
+                                .font(.system(size: isOnRightBar ? 10 : 10.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(isHidden ? 0.42 : 0.86))
+                                .lineLimit(1)
+                        }
                     }
+                    .padding(.horizontal, entry.badgeText == nil ? 0 : 6)
+                    .frame(minWidth: cellHeight)
                 }
-                .padding(.horizontal, entry.badgeText == nil ? 0 : 6)
-                .frame(minWidth: cellHeight)
 
                 if let text = badge.displayText {
                     Text(text.isEmpty ? " " : text)
@@ -566,26 +746,57 @@ private struct UnifiedStatusSlotCell: View {
                         .padding(.top, 1)
                         .padding(.trailing, 1)
                 }
+
+                if isManageMode {
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(.white, Color.accentColor)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                            .padding(.top, 1)
+                            .padding(.trailing, 1)
+                    }
+
+                    if isHidden || isMuted {
+                        Image(systemName: isHidden ? "eye.slash.fill" : "bell.slash.fill")
+                            .font(.system(size: 7.5, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(2.5)
+                            .background(
+                                (isHidden ? Color.white.opacity(0.24) : Color.orange.opacity(0.75)),
+                                in: .circle
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                            .padding(.bottom, 1)
+                            .padding(.leading, 1)
+                    }
+                }
             }
             .frame(height: cellHeight)
             .opacity(isBeingDragged ? 0.28 : 1.0)
             .background(
-                (isBeingDragged
-                    ? Color.accentColor.opacity(0.18)
-                    : (isRightBarCellTargeted ? Color.accentColor.opacity(0.22) : (isHovered ? Color.white.opacity(0.14) : Color.clear))),
+                (isSelected
+                    ? Color.accentColor.opacity(0.24)
+                    : (isBeingDragged
+                        ? Color.accentColor.opacity(0.18)
+                        : (isRightBarCellTargeted ? Color.accentColor.opacity(0.22) : (isHovered ? Color.white.opacity(0.14) : Color.clear)))),
                 in: .rect(cornerRadius: 8)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(
-                        isBeingDragged ? Color.accentColor.opacity(0.65) : Color.clear,
-                        style: StrokeStyle(lineWidth: 1, dash: [3, 2])
+                        isSelected
+                            ? Color.accentColor.opacity(0.85)
+                            : (isBeingDragged ? Color.accentColor.opacity(0.65) : Color.clear),
+                        style: isSelected ? StrokeStyle(lineWidth: 1.35) : StrokeStyle(lineWidth: 1, dash: [3, 2])
                     )
             )
             .contentShape(.rect(cornerRadius: 8))
         }
         .onHover { isHovered = $0 }
         .onDrag {
+            guard !controller.isTrayManageMode else { return NSItemProvider() }
             controller.beginTrayDrag(entry.id)
             return IslandGridReorderDropDelegate.provider(for: entry.id)
         }
@@ -736,18 +947,29 @@ struct AnchoredStatusEntryButton<Label: View>: View {
 
     var body: some View {
         Button {
-            controller.handleEntryPrimaryClick(
+            controller.handleEntryClick(
                 entry,
+                rightClick: false,
                 anchorView: anchor.view,
-                anchorRect: anchor.view?.bounds ?? .zero,
-                optionPressed: NSEvent.modifierFlags.contains(.option)
+                anchorRect: anchor.view?.bounds ?? .zero
             )
         } label: {
             label()
         }
         .buttonStyle(.plain)
         .overlay { StatusEntryMenuBridge(entry: entry, controller: controller, anchor: anchor) }
-        .help(entry.tooltipText)
+        .help(helpText)
+    }
+
+    private var helpText: String {
+        if controller.isTrayManageMode {
+            var tags: [String] = [entry.appName]
+            if controller.state.hiddenIDs.contains(entry.id) { tags.append("已隐藏") }
+            if controller.state.isBadgeMuted(entry.id) { tags.append("已静音红点") }
+            tags.append("点击选中")
+            return tags.joined(separator: " · ")
+        }
+        return "\(entry.tooltipText)（左/右键同原状态栏 · ⌥右键快捷管理）"
     }
 }
 
@@ -775,6 +997,7 @@ private struct StatusEntryMenuBridge: NSViewRepresentable {
 private final class StatusEntryMenuTarget: NSView {
     var entry: StatusEntry
     private weak var controller: NotchIslandController?
+    private var isTrackingNativeRightClick = false
 
     init(entry: StatusEntry, controller: NotchIslandController) {
         self.entry = entry
@@ -787,30 +1010,74 @@ private final class StatusEntryMenuTarget: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let event = NSApp.currentEvent else { return nil }
-        let isContext = event.type == .rightMouseDown
+        let isRightOrControl = event.type == .rightMouseDown
+            || event.type == .rightMouseUp
             || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
-        return isContext ? super.hitTest(point) : nil
+        return isRightOrControl ? super.hitTest(point) : nil
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override func mouseDown(with event: NSEvent) {
-        if event.modifierFlags.contains(.control), let menu = menu(for: event) {
+    override func rightMouseDown(with event: NSEvent) {
+        guard let controller else { return }
+        if controller.isTrayManageMode {
+            isTrackingNativeRightClick = false
+            controller.toggleManageSelection(entry.id)
+            return
+        }
+        // Option + Right-click opens Notch Island's quick single-item management menu immediately.
+        if event.modifierFlags.contains(.option), let menu = makeManageMenu(controller: controller) {
+            isTrackingNativeRightClick = false
             NSMenu.popUpContextMenu(menu, with: event, for: self)
+            return
+        }
+        // Defer forwarding native right-click until rightMouseUp so the user's physical release
+        // never dismisses a freshly opened native status bar menu or popover.
+        isTrackingNativeRightClick = true
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        guard isTrackingNativeRightClick else { return }
+        isTrackingNativeRightClick = false
+        let local = convert(event.locationInWindow, from: nil)
+        guard bounds.insetBy(dx: -4, dy: -4).contains(local) else { return }
+        controller?.handleEntryClick(
+            entry,
+            rightClick: true,
+            anchorView: self,
+            anchorRect: bounds
+        )
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let controller else {
+            super.mouseDown(with: event)
+            return
+        }
+        if event.modifierFlags.contains(.control) {
+            if controller.isTrayManageMode {
+                controller.toggleManageSelection(entry.id)
+            } else if event.modifierFlags.contains(.option), let menu = makeManageMenu(controller: controller) {
+                NSMenu.popUpContextMenu(menu, with: event, for: self)
+            } else {
+                controller.handleEntryClick(
+                    entry,
+                    rightClick: true,
+                    anchorView: self,
+                    anchorRect: bounds
+                )
+            }
         } else {
             super.mouseDown(with: event)
         }
     }
 
-    override func menu(for event: NSEvent) -> NSMenu? {
-        guard let controller else { return nil }
+    private func makeManageMenu(controller: NotchIslandController) -> NSMenu? {
         let menu = NSMenu()
         let isMuted = controller.state.isBadgeMuted(entry.id)
+        let isHidden = controller.state.hiddenIDs.contains(entry.id)
         menu.addItem(command(isMuted ? "恢复此应用红点通知" : "忽略此应用红点通知", #selector(toggleBadgeMuted)))
-        menu.addItem(command("在抽屉中隐藏此图标", #selector(hideEntry)))
-        if !entry.isOccludedByNotch {
-            menu.addItem(command("右键点击原图标 (⌥点击)", #selector(forwardRightClick)))
-        }
+        menu.addItem(command(isHidden ? "恢复在抽屉中显示此图标" : "在抽屉中隐藏此图标", #selector(toggleHidden)))
         menu.addItem(.separator())
         menu.addItem(command("退出 \(entry.appName)", #selector(quitApp)))
         return menu
@@ -823,7 +1090,6 @@ private final class StatusEntryMenuTarget: NSView {
     }
 
     @objc private func toggleBadgeMuted() { controller?.toggleBadgeMuted(for: entry) }
-    @objc private func hideEntry() { controller?.hideEntry(entry) }
-    @objc private func forwardRightClick() { controller?.forwardRightClick(for: entry) }
+    @objc private func toggleHidden() { controller?.toggleEntryHidden(entry) }
     @objc private func quitApp() { controller?.quitOwningApp(for: entry) }
 }

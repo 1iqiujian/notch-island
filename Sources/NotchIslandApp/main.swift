@@ -11,6 +11,7 @@ withExtendedLifetime(delegate) {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let controller = NotchIslandController(
         statusService: AccessibilityStatusService(),
+        imageCapturer: StatusItemImageCapturer(),
         persistence: StatePersistence(),
         badgeService: NotificationBadgeService(),
         separatorService: MenuBarSeparatorService(),

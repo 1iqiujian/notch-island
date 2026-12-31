@@ -10,12 +10,18 @@ final class NotchIslandController {
     private(set) var state: NotchIslandState
     private(set) var activeDisplay: ActiveDisplayGeometry
     private(set) var visibleEntries: [StatusEntry] = []
+    private(set) var hiddenEntries: [StatusEntry] = []
     private(set) var entryBadges: [StatusEntryID: NotificationBadge] = [:]
     private(set) var shelfItems: [ShelfItem] = []
 
     private(set) var isAccessibilityTrusted = false
+    private(set) var isScreenCaptureTrusted = false
+    private(set) var isScreenCaptureBannerDismissed = false
+    private(set) var capturedEntryImages: [StatusEntryID: NSImage] = [:]
     private(set) var isRefreshing = false
     private(set) var isSettingsExpanded = false
+    private(set) var isTrayManageMode = false
+    private(set) var selectedManageEntryIDs: Set<StatusEntryID> = []
     private(set) var isFullscreenHidden = false
     private(set) var isDragHoveringNotch = false
     private(set) var isMovingTopBarEntry = false
@@ -230,6 +236,37 @@ final class NotchIslandController {
         activeDraggedEntryID != nil
     }
 
+    var canEnterTrayManageMode: Bool {
+        isAccessibilityTrusted && (!visibleEntries.isEmpty || !hiddenEntries.isEmpty)
+    }
+
+    var shouldShowScreenCaptureBanner: Bool {
+        isAccessibilityTrusted
+            && !isScreenCaptureTrusted
+            && !isScreenCaptureBannerDismissed
+            && !isTrayManageMode
+            && !isSettingsExpanded
+            && !visibleEntries.isEmpty
+    }
+
+    /// Entries displayed in the lower「灵动岛」grid; in Manage Mode appends hidden entries dimmed
+    /// at the tail so individual icons can be inspected and unhidden without resetting all.
+    var trayGridEntries: [StatusEntry] {
+        isTrayManageMode ? (displayedIslandEntries + hiddenEntries) : displayedIslandEntries
+    }
+
+    var allManageableEntryIDs: [StatusEntryID] {
+        (displayedRightBarEntries + displayedIslandEntries + hiddenEntries).map(\.id)
+    }
+
+    var batchMuteWillMute: Bool {
+        !selectedManageEntryIDs.isEmpty && !selectedManageEntryIDs.allSatisfy { state.isBadgeMuted($0) }
+    }
+
+    var batchHideWillHide: Bool {
+        !selectedManageEntryIDs.isEmpty && !selectedManageEntryIDs.allSatisfy { state.hiddenIDs.contains($0) }
+    }
+
     var preferredDrawerWidth: CGFloat {
         NotchWindowLayout.expandedWidth
     }
@@ -248,17 +285,19 @@ final class NotchIslandController {
                 )
             } else if !isAccessibilityTrusted {
                 bodyHeight = 52
-            } else if visibleEntries.isEmpty {
+            } else if visibleEntries.isEmpty && !(isTrayManageMode && !hiddenEntries.isEmpty) {
                 bodyHeight = 48
             } else {
                 let topZoneHeight: CGFloat = 44
                 let hintHeight: CGFloat = pendingRelaunchHint == nil ? 0 : 32
-                let rows = estimatedUnifiedTrayRows(for: displayedIslandEntries)
+                let screenCapBannerHeight: CGFloat = shouldShowScreenCaptureBanner ? 30 : 0
+                let manageBarHeight: CGFloat = isTrayManageMode ? 38 : 0
+                let rows = estimatedUnifiedTrayRows(for: trayGridEntries)
                 let visibleRows = min(4, max(1, rows))
                 let gridHeight = CGFloat(visibleRows) * TrayTabView.slotHeight
                     + CGFloat(visibleRows - 1) * TrayTabView.verticalSpacing
                     + 10
-                bodyHeight = topZoneHeight + hintHeight + gridHeight
+                bodyHeight = topZoneHeight + hintHeight + screenCapBannerHeight + gridHeight + manageBarHeight
             }
         case .shelf:
             if shelfItems.isEmpty {
@@ -288,10 +327,17 @@ final class NotchIslandController {
         var cursorX: CGFloat = 0
         var rows = 1
         for entry in entries {
-            let itemWidth: CGFloat = if let badgeText = entry.badgeText, !badgeText.isEmpty {
-                TrayTabView.slotHeight + CGFloat(badgeText.count) * 9 + 14
+            let itemWidth: CGFloat
+            if let captured = capturedEntryImages[entry.id] {
+                let targetHeight: CGFloat = 24
+                let ratioWidth = captured.size.height > 0
+                    ? (captured.size.width / captured.size.height) * targetHeight
+                    : targetHeight
+                itemWidth = max(TrayTabView.slotHeight, min(110, ratioWidth) + 10)
+            } else if let badgeText = entry.badgeText, !badgeText.isEmpty {
+                itemWidth = TrayTabView.slotHeight + CGFloat(badgeText.count) * 9 + 14
             } else {
-                TrayTabView.slotHeight
+                itemWidth = TrayTabView.slotHeight
             }
             if cursorX > 0 && cursorX + itemWidth > maxRowWidth {
                 rows += 1
@@ -306,6 +352,7 @@ final class NotchIslandController {
     // MARK: - Dependencies & Private Tasks
 
     @ObservationIgnored private let statusService: any StatusEntryInteracting
+    @ObservationIgnored private let imageCapturer: (any StatusItemImageCapturing)?
     @ObservationIgnored private let persistence: any StatePersisting
     @ObservationIgnored private let badgeService: any NotificationBadgeReading
     @ObservationIgnored private let separatorService: any MenuBarSeparating
@@ -341,10 +388,18 @@ final class NotchIslandController {
     @ObservationIgnored private var copyResetTask: Task<Void, Never>?
     @ObservationIgnored private var permissionPollTask: Task<Void, Never>?
     @ObservationIgnored private var entryActionTask: Task<Void, Never>?
-    @ObservationIgnored private var temporarySeparatorRestoreTask: Task<Void, Never>?
+    @ObservationIgnored private var entryActionStartedAt: ContinuousClock.Instant?
+    @ObservationIgnored private var imageCaptureTask: Task<Void, Never>?
+    @ObservationIgnored private var postClickIconRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var separatorBoundaryRecoveryTask: Task<Void, Never>?
-    @ObservationIgnored private var isTemporarySeparatorRevealed = false
-    @ObservationIgnored private var temporarySeparatorRevealPID: pid_t?
+    @ObservationIgnored private var temporaryRevealedLockedEntryID: StatusEntryID?
+    /// Session-learned `(entryID, rightClick)` pairs empirically proven to open that app's static `AXMenu`.
+    /// Strictly distinguishes left-click vs. right-click so action buttons (e.g. Amphetamine right-click)
+    /// are NEVER hijacked into a menu. Cleared whenever the user taps the manual refresh button.
+    @ObservationIgnored private var learnedStaticMenuButtons: Set<TrayClickButtonKey> = []
+    /// Session-learned entries whose popup window (e.g. SwiftUI `MenuBarExtra(.window)` like WonderBox)
+    /// is WindowServer-locked to its parent Layer-25 icon X coordinate and requires fast right-bar reveal.
+    @ObservationIgnored private var learnedLockedPopoverIDs: Set<StatusEntryID> = []
     @ObservationIgnored private var relaunchHintDismissTask: Task<Void, Never>?
     @ObservationIgnored private var outsideClickMonitor: Any?
     @ObservationIgnored private var lastTriggeredEntryPID: pid_t?
@@ -390,6 +445,7 @@ final class NotchIslandController {
 
     init(
         statusService: any StatusEntryInteracting,
+        imageCapturer: (any StatusItemImageCapturing)? = nil,
         persistence: any StatePersisting,
         badgeService: any NotificationBadgeReading,
         separatorService: any MenuBarSeparating,
@@ -401,6 +457,7 @@ final class NotchIslandController {
         systemMonitorService: (any SystemMonitoring)? = nil
     ) {
         self.statusService = statusService
+        self.imageCapturer = imageCapturer
         self.persistence = persistence
         self.badgeService = badgeService
         self.separatorService = separatorService
@@ -412,6 +469,7 @@ final class NotchIslandController {
             uniqueKeysWithValues: taskSessionIntegrations.map { ($0.source, $0) }
         )
         self.systemMonitorService = systemMonitorService
+        self.isScreenCaptureTrusted = imageCapturer?.isScreenCaptureTrusted() ?? false
 
         let loadedState = persistence.load()
         self.state = loadedState
@@ -450,6 +508,7 @@ final class NotchIslandController {
     }
 
     func start() {
+        MenuBarWindowServer.enableBackgroundCursorControl()
         workspaceMonitor.start()
         separatorService.start { [weak self] in
             guard let self else { return }
@@ -462,7 +521,7 @@ final class NotchIslandController {
             }
             // ControlCenter takes ~150-220ms after `statusItem.length = 10_000` to push hidden items
             // off-screen; schedule a brief settle re-check so System Monitor space checks never stay stale.
-            self.scheduleSeparatorBoundaryRecovery()
+            self.scheduleSeparatorBoundaryRecovery(refreshEntriesOnSettle: true)
         }
         refreshHookInstallStatus()
         taskServer.start()
@@ -487,7 +546,6 @@ final class NotchIslandController {
     func prepareToTerminate() async {
         isTerminating = true
         workspaceMonitor.stop()
-        separatorService.stop()
         hudService.stop()
         fileShelfService.stop()
         taskServer.stop()
@@ -495,6 +553,8 @@ final class NotchIslandController {
         systemMonitorPanel?.closeDetailPopover()
         systemMonitorPanel?.closeNoticePopover()
         stopOutsideClickMonitor()
+        permissionPollTask?.cancel()
+        permissionPollTask = nil
         permissionWindow?.dismissWindow()
         hudDismissTask?.cancel()
         taskBubbleExpireTask?.cancel()
@@ -502,12 +562,12 @@ final class NotchIslandController {
         taskClockTask?.cancel()
         copyResetTask?.cancel()
         fullscreenPeekTask?.cancel()
-        temporarySeparatorRestoreTask?.cancel()
-        temporarySeparatorRestoreTask = nil
         separatorBoundaryRecoveryTask?.cancel()
         separatorBoundaryRecoveryTask = nil
-        isTemporarySeparatorRevealed = false
-        temporarySeparatorRevealPID = nil
+        imageCaptureTask?.cancel()
+        imageCaptureTask = nil
+        postClickIconRefreshTask?.cancel()
+        postClickIconRefreshTask = nil
         relaunchHintDismissTask?.cancel()
         discoveryTask?.cancel()
         cancelAllPIDProbeTasks()
@@ -532,16 +592,17 @@ final class NotchIslandController {
         let retained = Set(shelfItems.filter(\.isPinned).map(\.id))
         fileShelfService.cleanupEphemeralFiles(except: retained)
 
+        statusService.restoreLockedPopoverReveal()
         await entryActionTask?.value
-        await statusService.waitForTemporaryRevealRestoration()
+        await statusService.waitForLockedPopoverRestoration()
+        temporaryRevealedLockedEntryID = nil
+        separatorService.stop()
     }
 
     // MARK: - Native Menu Bar Separator
 
     private func refreshSeparatorBoundaryCache() {
-        // Never overwrite steady-state right-bar bounds while our separator is temporarily narrowed
-        // to reveal a hidden popover—doing so would poison System Monitor space checks.
-        guard !isTemporarySeparatorRevealed else { return }
+        guard temporaryRevealedLockedEntryID == nil else { return }
         let rightX = separatorService.currentSeparatorFrame().map { Double($0.maxX) }
         if cachedSeparatorRightX != rightX {
             cachedSeparatorRightX = rightX
@@ -557,6 +618,7 @@ final class NotchIslandController {
     }
 
     private func isEntryVisibleOnNativeRightBar(_ entry: StatusEntry) -> Bool {
+        guard entry.id != temporaryRevealedLockedEntryID else { return false }
         guard !entry.isOccludedByNotch, entry.frame.y >= -4, entry.frame.y < activeDisplay.barHeight + 8 else {
             return false
         }
@@ -586,11 +648,18 @@ final class NotchIslandController {
 
         isMovingTopBarEntry = true
         ignoreOutsideClickUntil = ContinuousClock.now + .seconds(2)
+        statusService.restoreLockedPopoverReveal()
         let sepFrame = separatorService.currentSeparatorFrame()
         let rightBarMinX = CGFloat(activeDisplay.notchMaxX)
         let screenWidth = CGFloat(activeDisplay.screenFrame.width)
 
         entryActionTask = Task { [weak self, statusService] in
+            await statusService.waitForLockedPopoverRestoration()
+            guard !Task.isCancelled else {
+                self?.isMovingTopBarEntry = false
+                self?.entryActionTask = nil
+                return
+            }
             self?.islandPanel?.setTemporarilyClickThrough(true)
             defer {
                 self?.islandPanel?.setTemporarilyClickThrough(false)
@@ -1049,15 +1118,13 @@ final class NotchIslandController {
             cancelAllPIDProbeTasks()
             expandedMenuBarWatchTask?.cancel()
             expandedMenuBarWatchTask = nil
-            temporarySeparatorRestoreTask?.cancel()
-            temporarySeparatorRestoreTask = nil
             separatorBoundaryRecoveryTask?.cancel()
             separatorBoundaryRecoveryTask = nil
-            if isTemporarySeparatorRevealed {
-                isTemporarySeparatorRevealed = false
-                temporarySeparatorRevealPID = nil
-                separatorService.setHidingLeftItems(true)
-            }
+            imageCaptureTask?.cancel()
+            imageCaptureTask = nil
+            postClickIconRefreshTask?.cancel()
+            postClickIconRefreshTask = nil
+            statusService.restoreLockedPopoverReveal()
             rightBarBoundaryFollowUpTask?.cancel()
             rightBarBoundaryFollowUpTask = nil
             badgeMonitorTask?.cancel()
@@ -1102,6 +1169,9 @@ final class NotchIslandController {
             refreshHookInstallStatus()
             updateOutsideClickMonitor()
         }
+        if targetTab == .tray && !isSettingsExpanded {
+            refreshCapturedImagesAsync()
+        }
         updateExpandedMenuBarWatcherIfNeeded()
         updateTaskClockIfNeeded()
         syncWindows()
@@ -1109,12 +1179,20 @@ final class NotchIslandController {
 
     func selectTab(_ tab: DrawerTab) {
         isSettingsExpanded = false
+        if tab != .tray && isTrayManageMode {
+            isTrayManageMode = false
+            selectedManageEntryIDs.removeAll()
+        }
         expand(to: tab)
     }
 
     func handleCancelOperation() {
         if islandState.isExpanded {
-            collapseNow()
+            if isTrayManageMode {
+                exitTrayManageMode()
+            } else {
+                collapseNow()
+            }
         } else if isSystemMonitorDetailOpen {
             closeSystemMonitorDetail()
         } else if systemMonitorFloatingNotice != nil {
@@ -1150,22 +1228,24 @@ final class NotchIslandController {
     func collapseNow() {
         guard islandState.isExpanded else { return }
         isSettingsExpanded = false
+        isTrayManageMode = false
+        selectedManageEntryIDs.removeAll()
         isDragHoveringNotch = false
         stopOutsideClickMonitor()
         mirroredMenu?.cancelTracking()
-        statusService.restoreTemporaryReveal()
         lastTriggeredEntryPID = nil
         lastTriggeredEntryAppBundlePath = nil
         activeDraggedEntryID = nil
         draftRightBarIDs = nil
         draftIslandIDs = nil
+        imageCaptureTask?.cancel()
+        imageCaptureTask = nil
+        postClickIconRefreshTask?.cancel()
+        postClickIconRefreshTask = nil
         islandState = .collapsed
-        if isTemporarySeparatorRevealed {
-            let stillShowingPopover = temporarySeparatorRevealPID.map {
-                Self.hasOnScreenPopoverWindow(pid: $0)
-            } ?? false
-            if !stillShowingPopover {
-                restoreTemporarySeparatorIfNeeded()
+        if temporaryRevealedLockedEntryID != nil {
+            if !statusService.isLockedPopoverPopupActive() {
+                statusService.restoreLockedPopoverReveal()
             }
         } else {
             refreshSeparatorBoundaryCache()
@@ -1350,7 +1430,10 @@ final class NotchIslandController {
         }
         guard outsideClickMonitor == nil else { return }
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) {
-            [weak self] _ in
+            [weak self] event in
+            if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == 0x4E49 {
+                return
+            }
             MainActor.assumeIsolated {
                 self?.handleGlobalMouseDown(at: NSEvent.mouseLocation)
             }
@@ -1480,8 +1563,75 @@ final class NotchIslandController {
 
     func openSettingsPanel() {
         refreshSeparatorBoundaryCache()
+        isTrayManageMode = false
+        selectedManageEntryIDs.removeAll()
         isSettingsExpanded = true
         expand(to: .tray)
+    }
+
+    // MARK: - Tray Multi-Select Manage Mode
+
+    func toggleTrayManageMode() {
+        if isTrayManageMode {
+            exitTrayManageMode()
+        } else {
+            guard canEnterTrayManageMode else { return }
+            isSettingsExpanded = false
+            activeDraggedEntryID = nil
+            draftRightBarIDs = nil
+            draftIslandIDs = nil
+            selectedManageEntryIDs.removeAll()
+            isTrayManageMode = true
+            syncWindows()
+        }
+    }
+
+    func exitTrayManageMode() {
+        guard isTrayManageMode else { return }
+        isTrayManageMode = false
+        selectedManageEntryIDs.removeAll()
+        syncWindows()
+    }
+
+    func toggleManageSelection(_ id: StatusEntryID) {
+        if selectedManageEntryIDs.contains(id) {
+            selectedManageEntryIDs.remove(id)
+        } else {
+            selectedManageEntryIDs.insert(id)
+        }
+    }
+
+    func selectAllManageEntries() {
+        selectedManageEntryIDs = Set(allManageableEntryIDs)
+    }
+
+    func clearManageSelection() {
+        selectedManageEntryIDs.removeAll()
+    }
+
+    func batchToggleSelectedBadgeMute() {
+        let ids = selectedManageEntryIDs
+        guard !ids.isEmpty else { return }
+        reconcile { $0.batchToggleBadgeMute(for: ids) }
+    }
+
+    func batchToggleSelectedHidden() {
+        let ids = selectedManageEntryIDs
+        guard !ids.isEmpty else { return }
+        selectedManageEntryIDs.removeAll()
+        reconcile { $0.batchToggleHidden(for: ids) }
+    }
+
+    func batchQuitSelectedEntries() {
+        let ids = selectedManageEntryIDs
+        guard !ids.isEmpty else { return }
+        let byID = Dictionary(uniqueKeysWithValues: (visibleEntries + hiddenEntries).map { ($0.id, $0) })
+        var seenPIDs: Set<pid_t> = []
+        for id in ids {
+            guard let entry = byID[id], seenPIDs.insert(entry.pid).inserted else { continue }
+            _ = statusService.quitOwningApp(for: entry)
+        }
+        selectedManageEntryIDs.removeAll()
     }
 
     func toggleAutoCaptureScreenshots() {
@@ -1530,7 +1680,8 @@ final class NotchIslandController {
                 }
                 guard !Task.isCancelled, let self else { return }
                 let nextAX = self.statusService.isAccessibilityTrusted(promptIfNeeded: false)
-                if nextAX != self.isAccessibilityTrusted {
+                let nextSC = self.imageCapturer?.isScreenCaptureTrusted() ?? false
+                if nextAX != self.isAccessibilityTrusted || nextSC != self.isScreenCaptureTrusted {
                     self.refreshEntriesAsync()
                 }
             }
@@ -1687,17 +1838,30 @@ final class NotchIslandController {
 
     private func commitFullDiscovery(_ entries: [StatusEntry], scanStartGeneration: UInt64) {
         let livePIDs = currentLivePIDs()
-        let merged = StatusDiscoveryMerger.mergeFullScan(
+        var merged = StatusDiscoveryMerger.mergeFullScan(
             scanned: entries,
             current: discoveredEntries,
             livePIDs: livePIDs,
             incrementalGenerations: incrementalCommitGenerations,
             scanStartGeneration: scanStartGeneration
         )
+        if let revealedID = temporaryRevealedLockedEntryID,
+           !merged.contains(where: { $0.id == revealedID }),
+           let existing = discoveredEntries.first(where: { $0.id == revealedID && livePIDs.contains($0.pid) })
+        {
+            merged.append(existing)
+        }
         incrementalCommitGenerations = incrementalCommitGenerations.filter { livePIDs.contains($0.key) }
         discoveredEntries = merged
+        let activeIDs = Set(merged.map(\.id))
+        if !capturedEntryImages.isEmpty {
+            capturedEntryImages = capturedEntryImages.filter { activeIDs.contains($0.key) }
+        }
         refreshSeparatorBoundaryCache()
         reconcile()
+        if islandState.isExpanded && (islandState.activeTab ?? .tray) == .tray && !isSettingsExpanded {
+            refreshCapturedImagesAsync()
+        }
     }
 
     private func scheduleRightBarBoundaryFollowUp() {
@@ -1738,6 +1902,7 @@ final class NotchIslandController {
         expandedMenuBarWatchTask = Task(priority: .utility) { [weak self, statusService] in
             let clock = ContinuousClock()
             var lastSignature = await statusService.mountedMenuBarWindowIDs()
+            var tick = 0
             while !Task.isCancelled {
                 do {
                     try await clock.sleep(for: .milliseconds(1_200))
@@ -1745,32 +1910,52 @@ final class NotchIslandController {
                     return
                 }
                 guard !Task.isCancelled, let self, !self.isTerminating, !self.isSystemAsleep else { return }
+                tick &+= 1
                 let current = await statusService.mountedMenuBarWindowIDs()
                 guard !Task.isCancelled else { return }
                 if current != lastSignature {
                     lastSignature = current
                     if !self.isMovingTopBarEntry
-                        && !self.isTemporarySeparatorRevealed
+                        && self.temporaryRevealedLockedEntryID == nil
                         && self.entryActionTask == nil
                         && !self.isRefreshing
                     {
                         self.refreshEntriesAsync()
                     }
+                } else if tick % 2 == 0,
+                          self.isScreenCaptureTrusted,
+                          !self.isMovingTopBarEntry,
+                          self.temporaryRevealedLockedEntryID == nil,
+                          self.entryActionTask == nil
+                {
+                    self.refreshCapturedImagesAsync()
                 }
             }
         }
     }
 
-    func refreshEntriesAsync() {
+    func refreshEntriesAsync(resetLearnedMenus: Bool = false) {
         guard !isTerminating else { return }
+        if resetLearnedMenus {
+            learnedStaticMenuButtons.removeAll()
+            learnedLockedPopoverIDs.removeAll()
+        }
         let wasTrusted = isAccessibilityTrusted
+        let wasScreenTrusted = isScreenCaptureTrusted
         isAccessibilityTrusted = statusService.isAccessibilityTrusted(promptIfNeeded: false)
+        isScreenCaptureTrusted = imageCapturer?.isScreenCaptureTrusted() ?? false
         if isAccessibilityTrusted != wasTrusted {
             syncHUDInterceptor()
-            if isAccessibilityTrusted {
+            if isAccessibilityTrusted && isScreenCaptureTrusted {
                 permissionWindow?.dismissWindow()
             }
             updateExpandedMenuBarWatcherIfNeeded()
+        }
+        if isScreenCaptureTrusted && !wasScreenTrusted {
+            isScreenCaptureBannerDismissed = false
+            refreshCapturedImagesAsync()
+        } else if !isScreenCaptureTrusted && !capturedEntryImages.isEmpty {
+            capturedEntryImages.removeAll()
         }
 
         let previous = discoveryTask
@@ -1800,99 +1985,346 @@ final class NotchIslandController {
         statusService.icon(for: entry)
     }
 
+    func capturedStatusIcon(for entry: StatusEntry) -> NSImage? {
+        capturedEntryImages[entry.id]
+    }
+
+    func dismissScreenCaptureBanner() {
+        isScreenCaptureBannerDismissed = true
+        syncWindows()
+    }
+
+    private func currentBackingScale() -> CGFloat {
+        NotchWindowLayout.screen(for: activeDisplay.displayID)?.backingScaleFactor
+            ?? NSScreen.main?.backingScaleFactor
+            ?? 2.0
+    }
+
+    /// Captures real macOS status bar icon pixels on demand (ONLY when the tray drawer is visible,
+    /// keeping idle CPU at 0% and avoiding any continuous screen recording indicator).
+    func refreshCapturedImagesAsync() {
+        guard !isTerminating, !isSystemAsleep, let imageCapturer else { return }
+        let trusted = imageCapturer.isScreenCaptureTrusted()
+        if trusted != isScreenCaptureTrusted {
+            isScreenCaptureTrusted = trusted
+        }
+        guard trusted else { return }
+        let targets = visibleEntries + hiddenEntries
+        guard !targets.isEmpty else { return }
+        let scale = currentBackingScale()
+
+        imageCaptureTask?.cancel()
+        imageCaptureTask = Task(priority: .userInitiated) { [weak self] in
+            let captured = await imageCapturer.captureImages(for: targets, scale: scale)
+            guard !Task.isCancelled, let self, !self.isTerminating else { return }
+            self.imageCaptureTask = nil
+            guard !captured.isEmpty else { return }
+            var merged = self.capturedEntryImages
+            var layoutMetricsChanged = false
+            for (id, image) in captured {
+                if let prev = merged[id] {
+                    if abs(prev.size.width - image.size.width) > 0.5 || abs(prev.size.height - image.size.height) > 0.5 {
+                        layoutMetricsChanged = true
+                    }
+                } else {
+                    layoutMetricsChanged = true
+                }
+                merged[id] = image
+            }
+            let liveIDs = Set((self.visibleEntries + self.hiddenEntries).map(\.id))
+            let pruned = merged.filter { liveIDs.contains($0.key) }
+            if pruned.count != merged.count {
+                layoutMetricsChanged = true
+            }
+            self.capturedEntryImages = pruned
+            if layoutMetricsChanged {
+                self.syncWindows()
+            }
+        }
+    }
+
+    /// Re-captures the clicked status bar item right after clicking so toggle actions
+    /// (e.g. Amphetamine, WeType, VPN) immediately update their real icon state in Notch Island.
+    private func schedulePostClickIconRefresh(for entry: StatusEntry, delaysMs: [Int] = [90, 220]) {
+        guard isScreenCaptureTrusted, let imageCapturer else { return }
+        let scale = currentBackingScale()
+        postClickIconRefreshTask?.cancel()
+        postClickIconRefreshTask = Task(priority: .userInitiated) { [weak self] in
+            for delayMs in delaysMs {
+                do {
+                    try await Task.sleep(for: .milliseconds(delayMs))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self, !self.isTerminating, !self.isSystemAsleep else { return }
+                if let fresh = await imageCapturer.captureImage(for: entry, scale: scale),
+                   !Task.isCancelled
+                {
+                    self.capturedEntryImages[entry.id] = fresh
+                }
+            }
+            self?.postClickIconRefreshTask = nil
+        }
+    }
+
     func notificationBadge(for entry: StatusEntry) -> NotificationBadge {
         guard !state.isBadgeMuted(entry.id) else { return .none }
         return entryBadges[entry.id] ?? .none
     }
 
-    func handleEntryPrimaryClick(_ entry: StatusEntry, anchorView: NSView?, anchorRect: NSRect, optionPressed: Bool) {
-        let rightClick = optionPressed && !entry.isOccludedByNotch
+    func handleEntryClick(
+        _ entry: StatusEntry,
+        rightClick: Bool,
+        anchorView: NSView?,
+        anchorRect: NSRect
+    ) {
+        if isTrayManageMode {
+            toggleManageSelection(entry.id)
+            return
+        }
+        // Clicking the same locked-popover icon while its popup is already open cleanly toggles it closed.
+        if temporaryRevealedLockedEntryID == entry.id, statusService.isLockedPopoverPopupActive() {
+            Task { [statusService] in
+                await statusService.toggleActiveLockedPopoverClosed()
+            }
+            return
+        }
+        let isOnNativeRightBar = isEntryVisibleOnNativeRightBar(entry)
+        let isMountedOnMenuBar = entry.frame.y >= -4 && entry.frame.y < 60
+        let buttonKey = TrayClickButtonKey(entryID: entry.id, rightClick: rightClick)
+        let popoverAnchor = popoverAnchorTarget(for: anchorView, anchorRect: anchorRect)
+        let strategy = TrayClickPlanner.plan(
+            isVisibleOnNativeRightBar: isOnNativeRightBar,
+            isMountedOnMenuBar: isMountedOnMenuBar,
+            hasNativeMenu: entry.hasNativeMenu,
+            isLearnedStaticMenuButton: learnedStaticMenuButtons.contains(buttonKey),
+            isLearnedLockedPopover: learnedLockedPopoverIDs.contains(entry.id),
+            rightClick: rightClick
+        )
         runEntryAction(for: entry) { [weak self, weak anchorView] in
             guard let self else { return nil }
-            if rightClick {
-                return await self.statusService.triggerRightClickOnVisibleItem(for: entry)
-            }
-            if entry.hasNativeMenu {
-                let nodes = await self.statusService.readMirroredMenu(for: entry)
+            switch strategy {
+            case .nativeDirectClick(let isRight):
+                if isRight {
+                    self.islandPanel?.setTemporarilyClickThrough(true)
+                    try? await Task.sleep(for: .milliseconds(15))
+                }
+                defer {
+                    if isRight {
+                        self.islandPanel?.setTemporarilyClickThrough(false)
+                    }
+                }
                 guard !Task.isCancelled else { return nil }
-                if !nodes.isEmpty, let anchorView, anchorView.window != nil {
-                    self.showMirroredMenu(nodes, for: entry, in: anchorView, anchorRect: anchorRect)
+                let outcome = await self.statusService.triggerNativeClick(for: entry, rightClick: isRight)
+                if outcome == .triggered {
+                    self.schedulePostClickIconRefresh(for: entry, delaysMs: [90, 220])
+                    return outcome
+                }
+                return await self.triggerOffBarFallback(
+                    for: entry,
+                    allowAXPress: !isRight,
+                    anchorView: anchorView,
+                    anchorRect: anchorRect
+                )
+
+            case .learnedMirroredMenuInPlace(let isRight):
+                if await self.presentMirroredMenuIfAvailable(
+                    for: entry,
+                    anchorView: anchorView,
+                    anchorRect: anchorRect
+                ) {
                     return nil
                 }
+                // Static menu disappeared or became dynamic: forget cache and fall back to zero-teleport click.
+                self.learnedStaticMenuButtons.remove(buttonKey)
+                guard !Task.isCancelled, self.islandState.isExpanded else { return nil }
+                return await self.triggerOffscreenClickAction(
+                    for: entry,
+                    rightClick: isRight,
+                    anchorView: anchorView,
+                    anchorRect: anchorRect,
+                    popoverAnchor: popoverAnchor
+                )
+
+            case .lockedPopoverTemporaryReveal(let isRight):
+                return await self.triggerLockedPopoverRevealAction(
+                    for: entry,
+                    rightClick: isRight,
+                    anchorView: anchorView,
+                    anchorRect: anchorRect
+                )
+
+            case .offscreenDirectClick(let isRight):
+                return await self.triggerOffscreenClickAction(
+                    for: entry,
+                    rightClick: isRight,
+                    anchorView: anchorView,
+                    anchorRect: anchorRect,
+                    popoverAnchor: popoverAnchor
+                )
+
+            case .offBarFallback(let allowAXPress):
+                return await self.triggerOffBarFallback(
+                    for: entry,
+                    allowAXPress: allowAXPress,
+                    anchorView: anchorView,
+                    anchorRect: anchorRect
+                )
             }
-            // If this B-class popover item was pushed off-screen by our own separator, temporarily collapse
-            // the separator so the item opens its genuine native popover cleanly, then restore automatically.
-            if entry.isOccludedByNotch && entry.frame.x < 0 {
-                return await self.triggerSeparatorHiddenPopover(for: entry)
-            }
-            if entry.isOccludedByNotch {
-                self.islandPanel?.setTemporarilyClickThrough(true)
-                defer { self.islandPanel?.setTemporarilyClickThrough(false) }
-                return await self.statusService.triggerOccludedPopoverWithTempReveal(for: entry)
-            }
-            return await self.statusService.triggerPrimaryAction(for: entry)
         }
     }
 
-    private func triggerSeparatorHiddenPopover(for entry: StatusEntry) async -> TriggerOutcome {
-        temporarySeparatorRestoreTask?.cancel()
-        temporarySeparatorRestoreTask = nil
+    private func triggerOffscreenClickAction(
+        for entry: StatusEntry,
+        rightClick: Bool,
+        anchorView: NSView?,
+        anchorRect: NSRect,
+        popoverAnchor: PopoverAnchorTarget
+    ) async -> TriggerOutcome? {
+        // Schedule an early parallel icon refresh (~85ms & ~260ms) so instant toggle actions
+        // like Amphetamine right-click flip visually inside Notch Island right away without
+        // waiting for the trailing popover/menu observation window to expire.
+        schedulePostClickIconRefresh(for: entry, delaysMs: [85, 190])
+        let result = await statusService.triggerOffscreenClick(
+            for: entry,
+            rightClick: rightClick,
+            popoverAnchor: popoverAnchor
+        )
+        switch result {
+        case .swappedStaticMenuToInPlace(let nodes):
+            postClickIconRefreshTask?.cancel()
+            postClickIconRefreshTask = nil
+            learnedStaticMenuButtons.insert(TrayClickButtonKey(entryID: entry.id, rightClick: rightClick))
+            if !Task.isCancelled, let anchorView, anchorView.window != nil {
+                showMirroredMenu(nodes, for: entry, in: anchorView, anchorRect: anchorRect)
+            }
+            return nil
+
+        case .lockedOffscreenPopover:
+            postClickIconRefreshTask?.cancel()
+            postClickIconRefreshTask = nil
+            learnedLockedPopoverIDs.insert(entry.id)
+            return await triggerLockedPopoverRevealAction(
+                for: entry,
+                rightClick: rightClick,
+                anchorView: anchorView,
+                anchorRect: anchorRect
+            )
+
+        case .completed(let outcome):
+            if outcome == .triggered || outcome == .temporarilyRevealedAndTriggered || outcome == .activatedOwningApp {
+                return outcome
+            }
+            postClickIconRefreshTask?.cancel()
+            postClickIconRefreshTask = nil
+            return await triggerOffBarFallback(
+                for: entry,
+                allowAXPress: !rightClick,
+                anchorView: anchorView,
+                anchorRect: anchorRect
+            )
+        }
+    }
+
+    /// Surgical fast-reveal fallback used strictly for WindowServer-locked off-screen popovers
+    /// (e.g. SwiftUI `MenuBarExtra(.window)` such as WonderBox).
+    private func triggerLockedPopoverRevealAction(
+        for entry: StatusEntry,
+        rightClick: Bool,
+        anchorView: NSView?,
+        anchorRect: NSRect
+    ) async -> TriggerOutcome? {
         separatorBoundaryRecoveryTask?.cancel()
         separatorBoundaryRecoveryTask = nil
-        isTemporarySeparatorRevealed = true
-        temporarySeparatorRevealPID = entry.pid
-        separatorService.setHidingLeftItems(false)
-        try? await Task.sleep(for: .milliseconds(160))
-        guard !Task.isCancelled else {
-            restoreTemporarySeparatorIfNeeded()
-            return .entryNotFound
-        }
-        islandPanel?.setTemporarilyClickThrough(true)
-        let outcome = await statusService.triggerOccludedPopoverWithTempReveal(for: entry)
-        islandPanel?.setTemporarilyClickThrough(false)
-        scheduleTemporarySeparatorRestore(forPID: entry.pid)
-        return outcome
-    }
+        temporaryRevealedLockedEntryID = entry.id
+        let sepFrame = separatorService.currentSeparatorFrame()
+        let rightBarMinX = CGFloat(activeDisplay.notchMaxX)
+        let drawerMaxX = CGFloat(activeDisplay.screenFrame.x + activeDisplay.screenFrame.width / 2)
+            + NotchWindowLayout.expandedWidth / 2
+        let safeZoneMinX = max(rightBarMinX + 40, drawerMaxX + 20)
 
-    private func scheduleTemporarySeparatorRestore(forPID pid: pid_t) {
-        temporarySeparatorRestoreTask?.cancel()
-        temporarySeparatorRestoreTask = Task { [weak self] in
-            let clock = ContinuousClock()
-            let started = clock.now
-            let deadline = started + .seconds(15)
-            var sawWindow = false
-            while clock.now < deadline {
-                do {
-                    try await clock.sleep(for: .milliseconds(200))
-                } catch {
-                    return
+        let outcome = await statusService.triggerLockedPopoverReveal(
+            for: entry,
+            rightClick: rightClick,
+            separatorFrame: sepFrame,
+            rightBarMinX: rightBarMinX,
+            safeZoneMinX: safeZoneMinX,
+            onRestored: { [weak self] in
+                guard let self else { return }
+                if self.temporaryRevealedLockedEntryID == entry.id {
+                    self.temporaryRevealedLockedEntryID = nil
                 }
-                guard !Task.isCancelled else { return }
-                let hasPopover = Self.hasOnScreenPopoverWindow(pid: pid)
-                if hasPopover {
-                    sawWindow = true
-                } else if sawWindow || clock.now >= started + .milliseconds(1_200) {
-                    break
+                self.scheduleSeparatorBoundaryRecovery(refreshEntriesOnSettle: false)
+                if self.islandState.isExpanded {
+                    self.schedulePostClickIconRefresh(for: entry, delaysMs: [90, 220])
                 }
             }
-            guard !Task.isCancelled, let self else { return }
-            self.restoreTemporarySeparatorIfNeeded()
+        )
+        if outcome != .temporarilyRevealedAndTriggered {
+            if temporaryRevealedLockedEntryID == entry.id {
+                temporaryRevealedLockedEntryID = nil
+            }
         }
+        if outcome == .triggered || outcome == .temporarilyRevealedAndTriggered {
+            return outcome
+        }
+        return await triggerOffBarFallback(
+            for: entry,
+            allowAXPress: !rightClick,
+            anchorView: anchorView,
+            anchorRect: anchorRect
+        )
     }
 
-    private func restoreTemporarySeparatorIfNeeded() {
-        temporarySeparatorRestoreTask?.cancel()
-        temporarySeparatorRestoreTask = nil
-        temporarySeparatorRevealPID = nil
-        guard isTemporarySeparatorRevealed else { return }
-        isTemporarySeparatorRevealed = false
-        separatorService.setHidingLeftItems(true)
-        scheduleSeparatorBoundaryRecovery()
+    private func popoverAnchorTarget(for anchorView: NSView?, anchorRect: NSRect) -> PopoverAnchorTarget {
+        let displayBounds = CGDisplayBounds(CGDirectDisplayID(activeDisplay.displayID))
+        let anchorCenterX: Double
+        if let anchorView, let window = anchorView.window {
+            let localRect = anchorRect.isEmpty ? anchorView.bounds : anchorRect
+            let winRect = anchorView.convert(localRect, to: nil)
+            let screenRect = window.convertToScreen(winRect)
+            anchorCenterX = Double(screenRect.midX)
+        } else {
+            anchorCenterX = activeDisplay.notchMidX
+        }
+        let preferredTopY = Double(displayBounds.minY) + Double(preferredDrawerHeight) + 6
+        return PopoverAnchorTarget(
+            anchorCenterX: anchorCenterX,
+            preferredTopY: preferredTopY,
+            displayMinX: Double(displayBounds.minX),
+            displayMinY: Double(displayBounds.minY),
+            displayWidth: Double(displayBounds.width),
+            displayHeight: Double(displayBounds.height)
+        )
     }
 
-    /// Re-measures the native right bar after macOS ControlCenter finishes expanding the separator
-    /// back to `10_000pt` so the System Monitor capsule reappears reliably with accurate space checks.
-    private func scheduleSeparatorBoundaryRecovery() {
+    private func presentMirroredMenuIfAvailable(
+        for entry: StatusEntry,
+        anchorView: NSView?,
+        anchorRect: NSRect
+    ) async -> Bool {
+        guard entry.hasNativeMenu else { return false }
+        let nodes = await statusService.readMirroredMenu(for: entry)
+        guard !Task.isCancelled, !nodes.isEmpty, let anchorView, anchorView.window != nil else { return false }
+        showMirroredMenu(nodes, for: entry, in: anchorView, anchorRect: anchorRect)
+        return true
+    }
+
+    private func triggerOffBarFallback(
+        for entry: StatusEntry,
+        allowAXPress: Bool,
+        anchorView: NSView?,
+        anchorRect: NSRect
+    ) async -> TriggerOutcome? {
+        if await presentMirroredMenuIfAvailable(for: entry, anchorView: anchorView, anchorRect: anchorRect) {
+            return nil
+        }
+        guard !Task.isCancelled, allowAXPress else { return .entryNotFound }
+        return await statusService.triggerPrimaryAction(for: entry)
+    }
+
+    /// Re-measures the native right bar after startup settle so the System Monitor capsule has accurate space checks.
+    private func scheduleSeparatorBoundaryRecovery(refreshEntriesOnSettle: Bool = false) {
         separatorBoundaryRecoveryTask?.cancel()
         separatorBoundaryRecoveryTask = Task { [weak self] in
             let clock = ContinuousClock()
@@ -1903,10 +2335,10 @@ final class NotchIslandController {
                     return
                 }
                 guard !Task.isCancelled, let self, !self.isTerminating, !self.isSystemAsleep else { return }
-                guard !self.isTemporarySeparatorRevealed else { return }
+                guard self.temporaryRevealedLockedEntryID == nil else { return }
                 self.refreshSeparatorBoundaryCache()
                 self.syncSystemMonitorWindow()
-                if index == 1 && self.islandState.isExpanded && !self.isRefreshing {
+                if refreshEntriesOnSettle && index == 1 && self.islandState.isExpanded && !self.isRefreshing {
                     self.refreshEntriesAsync()
                 }
             }
@@ -1914,31 +2346,17 @@ final class NotchIslandController {
         }
     }
 
-    private static func hasOnScreenPopoverWindow(pid: pid_t) -> Bool {
-        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-            as? [[String: Any]] ?? []
-        return windows.contains { window in
-            guard window[kCGWindowOwnerPID as String] as? pid_t == pid,
-                  let layer = window[kCGWindowLayer as String] as? Int, (1...102).contains(layer),
-                  let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
-                  let width = bounds["Width"], let height = bounds["Height"],
-                  (layer != 25 || height > 46),
-                  width >= 24, height >= 20,
-                  (window[kCGWindowAlpha as String] as? Double ?? 1) > 0
-            else { return false }
-            return true
-        }
-    }
-
-    func forwardRightClick(for entry: StatusEntry) {
-        runEntryAction(for: entry) { [statusService] in
-            await statusService.triggerRightClickOnVisibleItem(for: entry)
-        }
-    }
-
     func toggleBadgeMuted(for entry: StatusEntry) {
         let next = !state.isBadgeMuted(entry.id)
         reconcile { $0.setBadgeMuted(next, for: entry.id) }
+    }
+
+    func toggleEntryHidden(_ entry: StatusEntry) {
+        if state.hiddenIDs.contains(entry.id) {
+            reconcile { $0.unhide(entry.id) }
+        } else {
+            reconcile { $0.hide(entry.id) }
+        }
     }
 
     func hideEntry(_ entry: StatusEntry) {
@@ -1954,6 +2372,7 @@ final class NotchIslandController {
     }
 
     func beginTrayDrag(_ id: StatusEntryID) {
+        guard !isTrayManageMode else { return }
         activeDraggedEntryID = id
         if draftRightBarIDs == nil {
             draftRightBarIDs = liveRightBarEntries.map(\.id)
@@ -2062,9 +2481,18 @@ final class NotchIslandController {
         var next = state
         mutate?(&next)
         let visible = next.reconcile(discovered: discoveredEntries)
+        let hidden = next.hiddenEntries(discovered: discoveredEntries)
         let changed = next != state
         state = next
         visibleEntries = visible
+        hiddenEntries = hidden
+        if !selectedManageEntryIDs.isEmpty {
+            let liveIDs = Set((visible + hidden).map(\.id))
+            selectedManageEntryIDs.formIntersection(liveIDs)
+        }
+        if isTrayManageMode && visible.isEmpty && hidden.isEmpty {
+            isTrayManageMode = false
+        }
         if changed {
             persistence.save(next)
         }
@@ -2077,24 +2505,41 @@ final class NotchIslandController {
         for entry: StatusEntry,
         action: @escaping @MainActor () async -> TriggerOutcome?
     ) {
-        statusService.restoreTemporaryReveal()
-        guard entryActionTask == nil else { return }
+        guard !isMovingTopBarEntry, mirroredMenu == nil else { return }
+        let now = ContinuousClock.now
+        if let existingTask = entryActionTask {
+            // Protect the first 60ms while the click event is mid-dispatch, then allow a rapid
+            // subsequent click to supersede any trailing idle poll instead of dropping the click.
+            if let started = entryActionStartedAt, now - started < .milliseconds(60) {
+                return
+            }
+            existingTask.cancel()
+        }
+        if temporaryRevealedLockedEntryID != nil {
+            statusService.restoreLockedPopoverReveal()
+        }
+        entryActionStartedAt = now
         lastTriggeredEntryPID = entry.pid
         lastTriggeredEntryAppBundlePath = entry.appBundlePath
-        ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(350)
+        ignoreOutsideClickUntil = now + .milliseconds(350)
         entryActionTask = Task { [weak self, statusService] in
             defer {
-                self?.entryActionTask = nil
-                self?.ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(250)
+                if self?.entryActionStartedAt == now {
+                    self?.entryActionTask = nil
+                    self?.entryActionStartedAt = nil
+                    self?.ignoreOutsideClickUntil = ContinuousClock.now + .milliseconds(250)
+                }
             }
-            await statusService.waitForTemporaryRevealRestoration()
+            await statusService.waitForLockedPopoverRestoration()
             guard !Task.isCancelled else { return }
             _ = await action()
         }
     }
 
     private func showMirroredMenu(_ nodes: [MirroredMenuNode], for entry: StatusEntry, in anchor: NSView, anchorRect: NSRect) {
-        let target = MirroredMenuTarget()
+        let target = MirroredMenuTarget(entry: entry) { [statusService] targetEntry, path in
+            statusService.readMirroredSubmenu(for: targetEntry, path: path)
+        }
         let menu = target.makeMenu(from: nodes)
         let rect = anchorRect.isEmpty ? anchor.bounds : anchorRect
         let y = anchor.isFlipped ? rect.maxY + 4 : rect.minY - 4
@@ -2104,8 +2549,9 @@ final class NotchIslandController {
         }
         mirroredMenu = nil
         guard let path = target.selectedPath, !Task.isCancelled else { return }
-        Task { [statusService] in
+        Task { [weak self, statusService] in
             _ = await statusService.pressMirroredMenuItem(for: entry, path: path)
+            self?.schedulePostClickIconRefresh(for: entry, delaysMs: [90, 220])
         }
     }
 
@@ -3013,16 +3459,40 @@ private final class UnreadBubbleMenuTarget: NSObject {
     }
 }
 
-// MARK: - In-Place Mirrored Menu Delegate
+// MARK: - In-Place Mirrored Menu Delegate (Lazy On-Hover Submenu Hydration)
 
-private final class MirroredMenuTarget: NSObject {
+private final class MirroredMenuTarget: NSObject, NSMenuDelegate {
+    private let entry: StatusEntry
+    private let submenuLoader: (StatusEntry, [Int]) -> [MirroredMenuNode]
+    private var lazySubmenuPaths: [ObjectIdentifier: [Int]] = [:]
+    private var populatedSubmenus: Set<ObjectIdentifier> = []
     private(set) var selectedPath: [Int]?
+
+    init(entry: StatusEntry, submenuLoader: @escaping (StatusEntry, [Int]) -> [MirroredMenuNode]) {
+        self.entry = entry
+        self.submenuLoader = submenuLoader
+    }
 
     func makeMenu(from nodes: [MirroredMenuNode]) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
         populate(menu, with: nodes)
         return menu
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        let key = ObjectIdentifier(menu)
+        guard let path = lazySubmenuPaths[key], !populatedSubmenus.contains(key) else { return }
+        populatedSubmenus.insert(key)
+        menu.removeAllItems()
+        let childNodes = submenuLoader(entry, path)
+        if !childNodes.isEmpty {
+            populate(menu, with: childNodes)
+        } else {
+            let empty = NSMenuItem(title: "无可用选项", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+        }
     }
 
     private func populate(_ menu: NSMenu, with nodes: [MirroredMenuNode]) {
@@ -3040,6 +3510,12 @@ private final class MirroredMenuTarget: NSObject {
                 let submenu = NSMenu(title: node.title)
                 submenu.autoenablesItems = false
                 populate(submenu, with: node.children)
+                item.submenu = submenu
+            } else if node.hasSubmenu {
+                let submenu = NSMenu(title: node.title)
+                submenu.autoenablesItems = false
+                submenu.delegate = self
+                lazySubmenuPaths[ObjectIdentifier(submenu)] = node.path
                 item.submenu = submenu
             } else if node.isEnabled {
                 item.target = self

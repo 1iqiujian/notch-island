@@ -2,12 +2,13 @@ import AppKit
 import CoreGraphics
 import SwiftUI
 
-/// Standalone floating Permission Onboarding window shown automatically at launch only when
-/// Accessibility permission is missing (zero Screen Recording permission needed!).
-/// Clicking「前往设置」opens Accessibility settings and smoothly docks this window directly
-/// beneath the System Settings window so the user can drag `NotchIsland.app` straight up into the list.
+/// Standalone floating Permission Onboarding window shown automatically at launch when
+/// Accessibility permission is missing, and also accessible anytime to enable Screen Recording
+/// for real macOS status bar icons (on-demand single-frame capture, 0% idle recording).
+/// Clicking「前往设置」opens the corresponding System Settings pane and smoothly docks this
+/// window directly beneath it so the user can drag `NotchIsland.app` straight up into the list.
 final class PermissionOnboardingWindow: NSPanel, NSWindowDelegate {
-    private static let panelSize = CGSize(width: 400, height: 228)
+    private static let panelSize = CGSize(width: 420, height: 316)
     private weak var controller: NotchIslandController?
     private var dockTask: Task<Void, Never>?
 
@@ -28,7 +29,7 @@ final class PermissionOnboardingWindow: NSPanel, NSWindowDelegate {
         isReleasedWhenClosed = false
         backgroundColor = NSColor(white: 0.08, alpha: 0.98)
         collectionBehavior = [.moveToActiveSpace, .ignoresCycle]
-        title = "刘海灵动岛 · 辅助功能权限"
+        title = "刘海灵动岛 · 系统权限配置"
         delegate = self
 
         let hosting = NSHostingView(rootView: PermissionOnboardingView(controller: controller, window: self))
@@ -155,63 +156,45 @@ private struct PermissionOnboardingView: View {
     weak var window: PermissionOnboardingWindow?
 
     var body: some View {
-        let isTrusted = controller?.isAccessibilityTrusted == true
-        VStack(alignment: .leading, spacing: 12) {
+        let isAXTrusted = controller?.isAccessibilityTrusted == true
+        let isScreenTrusted = controller?.isScreenCaptureTrusted == true
+        VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 10) {
                 Image(nsImage: NSWorkspace.shared.icon(forFile: Bundle.main.bundleURL.path))
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(width: 34, height: 34)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("授予辅助功能权限")
+                    Text("配置系统权限")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
-                    Text("只需这一项权限（无需屏幕录制、绝不亮录屏紫灯）")
+                    Text("辅助功能用于操控托盘，屏幕录制用于还原真实状态栏图标")
                         .font(.system(size: 11))
                         .foregroundStyle(.white.opacity(0.6))
                         .lineLimit(1)
                 }
             }
-            .padding(.top, 6)
+            .padding(.top, 4)
 
-            HStack(spacing: 9) {
-                Image(systemName: isTrusted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                    .font(.system(size: 15))
-                    .foregroundStyle(isTrusted ? Color(red: 0.25, green: 0.88, blue: 0.48) : .orange)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("辅助功能")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.94))
-                    Text("收纳杂乱状态栏图标、原地镜像菜单与音量/亮度 HUD")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.55))
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 0)
-
-                if isTrusted {
-                    Text("已授权")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.25, green: 0.88, blue: 0.48))
-                } else {
-                    Button("前往设置") {
-                        window?.openSettingsAndAutoDock(
-                            urlString: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4.5)
-                    .background(Color.accentColor.opacity(0.75), in: .capsule)
-                }
+            permissionRow(
+                title: "辅助功能（必需）",
+                subtitle: "收纳管理状态栏图标、原位左右键与音量/亮度 HUD",
+                granted: isAXTrusted
+            ) {
+                window?.openSettingsAndAutoDock(
+                    urlString: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+                )
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
-            .background(Color.white.opacity(0.07), in: .rect(cornerRadius: 11))
+
+            permissionRow(
+                title: "屏幕录制（真实图标）",
+                subtitle: "仅展开时按需抓取真实图标与开关态，收起零录制；授权后需重开生效",
+                granted: isScreenTrusted
+            ) {
+                window?.openSettingsAndAutoDock(
+                    urlString: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+                )
+            }
 
             DraggableAppChip(
                 subtitle: "点「前往设置」后窗口会自动停靠到下方，按住往上拖入列表松手即可",
@@ -233,7 +216,7 @@ private struct PermissionOnboardingView: View {
 
                 Spacer(minLength: 0)
 
-                Button(isTrusted ? "完成" : "稍后配置") {
+                Button(isAXTrusted && isScreenTrusted ? "完成" : "稍后配置") {
                     window?.dismissWindow()
                 }
                 .buttonStyle(.plain)
@@ -248,5 +231,47 @@ private struct PermissionOnboardingView: View {
         .padding(.top, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .preferredColorScheme(.dark)
+    }
+
+    private func permissionRow(
+        title: String,
+        subtitle: String,
+        granted: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .font(.system(size: 15))
+                .foregroundStyle(granted ? Color(red: 0.25, green: 0.88, blue: 0.48) : .orange)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.94))
+                Text(subtitle)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            if granted {
+                Text("已授权")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.25, green: 0.88, blue: 0.48))
+            } else {
+                Button("前往设置", action: action)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4.5)
+                    .background(Color.accentColor.opacity(0.75), in: .capsule)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background(Color.white.opacity(0.07), in: .rect(cornerRadius: 11))
     }
 }

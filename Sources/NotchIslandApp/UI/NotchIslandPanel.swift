@@ -42,6 +42,7 @@ final class NotchIslandPanel: NSPanel {
 
     func setTemporarilyClickThrough(_ enabled: Bool) {
         ignoresMouseEvents = enabled
+        CATransaction.flush()
     }
 
     func containsInteractivePoint(atScreenPoint appKitPoint: NSPoint) -> Bool {
@@ -54,6 +55,9 @@ final class NotchIslandPanel: NSPanel {
     }
 
     override func keyDown(with event: NSEvent) {
+        if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == 0x4E49 {
+            return
+        }
         if event.keyCode == 53 {
             cancelOperation(nil)
         } else {
@@ -63,6 +67,9 @@ final class NotchIslandPanel: NSPanel {
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown && event.keyCode == 53 {
+            if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == 0x4E49 {
+                return
+            }
             keyDown(with: event)
         } else {
             super.sendEvent(event)

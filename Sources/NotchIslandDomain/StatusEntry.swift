@@ -49,6 +49,7 @@ public struct MirroredMenuNode: Identifiable, Equatable, Sendable {
     public let isSeparator: Bool
     public let isEnabled: Bool
     public let markChar: String
+    public let hasSubmenu: Bool
     public let children: [MirroredMenuNode]
 
     public init(
@@ -57,6 +58,7 @@ public struct MirroredMenuNode: Identifiable, Equatable, Sendable {
         isSeparator: Bool,
         isEnabled: Bool,
         markChar: String = "",
+        hasSubmenu: Bool = false,
         children: [MirroredMenuNode] = []
     ) {
         self.id = path.map(String.init).joined(separator: ".")
@@ -65,6 +67,7 @@ public struct MirroredMenuNode: Identifiable, Equatable, Sendable {
         self.isSeparator = isSeparator
         self.isEnabled = isEnabled
         self.markChar = markChar
+        self.hasSubmenu = hasSubmenu || !children.isEmpty
         self.children = children
     }
 }

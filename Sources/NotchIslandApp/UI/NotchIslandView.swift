@@ -121,6 +121,14 @@ struct NotchDrawerContentView: View {
             Spacer(minLength: 0)
 
             HStack(spacing: 4) {
+                if activeTab == .tray && !controller.isSettingsExpanded && controller.canEnterTrayManageMode {
+                    headerIconButton(
+                        "checklist",
+                        help: controller.isTrayManageMode ? "退出管理模式" : "多选管理图标（静音 / 隐藏 / 退出）",
+                        active: controller.isTrayManageMode
+                    ) { controller.toggleTrayManageMode() }
+                }
+
                 headerIconButton(
                     controller.state.isDrawerPinned ? "pin.fill" : "pin",
                     help: controller.state.isDrawerPinned ? "取消钉住" : "钉住抽屉保持展开",
@@ -128,7 +136,7 @@ struct NotchDrawerContentView: View {
                 ) { controller.toggleDrawerPinned() }
 
                 Button {
-                    controller.refreshEntriesAsync()
+                    controller.refreshEntriesAsync(resetLearnedMenus: true)
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 10, weight: .semibold))

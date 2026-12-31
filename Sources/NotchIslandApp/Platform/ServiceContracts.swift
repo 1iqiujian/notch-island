@@ -10,8 +10,20 @@ enum MenuBarMoveOutcome: Equatable, Sendable {
     case failed
 }
 
+enum OffscreenClickResult: Equatable, Sendable {
+    /// Zero-teleport off-screen click executed (toggle action, popover anchored in-place, or native menu).
+    case completed(TriggerOutcome)
+    /// Off-screen click opened the app's static `AXMenu`; dismissed via `AXCancel` so the caller
+    /// can pop the fast top-level mirrored menu in-place and remember this button.
+    case swappedStaticMenuToInPlace([MirroredMenuNode])
+    /// Off-screen click opened a WindowServer-locked popup (e.g. SwiftUI `MenuBarExtra(.window)`)
+    /// whose real CG window stayed off-screen (`x < 0`) despite `AXPosition`; closed cleanly so
+    /// the caller can fast-reveal this single icon on the right bar and remember this app.
+    case lockedOffscreenPopover
+}
+
 /// Platform boundary for asynchronous Accessibility discovery, in-place menu mirroring,
-/// hidden-popover reveal, and zero-flicker teleporting across the native Menu Bar Separator.
+/// zero-cursor-move off-screen clicks, and right-bar drag reordering across the Menu Bar Separator.
 protocol StatusEntryInteracting {
     func isAccessibilityTrusted(promptIfNeeded: Bool) -> Bool
     func discoverEntries() async -> [StatusEntry]
@@ -19,10 +31,27 @@ protocol StatusEntryInteracting {
     func mountedMenuBarWindowIDs() async -> Set<Int64>
     func icon(for entry: StatusEntry) -> NSImage
     func readMirroredMenu(for entry: StatusEntry) async -> [MirroredMenuNode]
+    func readMirroredSubmenu(for entry: StatusEntry, path: [Int]) -> [MirroredMenuNode]
     func pressMirroredMenuItem(for entry: StatusEntry, path: [Int]) async -> TriggerOutcome
     func triggerPrimaryAction(for entry: StatusEntry) async -> TriggerOutcome
-    func triggerOccludedPopoverWithTempReveal(for entry: StatusEntry) async -> TriggerOutcome
-    func triggerRightClickOnVisibleItem(for entry: StatusEntry) async -> TriggerOutcome
+    func triggerNativeClick(for entry: StatusEntry, rightClick: Bool) async -> TriggerOutcome
+    func triggerOffscreenClick(
+        for entry: StatusEntry,
+        rightClick: Bool,
+        popoverAnchor: PopoverAnchorTarget
+    ) async -> OffscreenClickResult
+    func triggerLockedPopoverReveal(
+        for entry: StatusEntry,
+        rightClick: Bool,
+        separatorFrame: CGRect?,
+        rightBarMinX: CGFloat,
+        safeZoneMinX: CGFloat,
+        onRestored: @escaping @MainActor () -> Void
+    ) async -> TriggerOutcome
+    func isLockedPopoverPopupActive() -> Bool
+    func toggleActiveLockedPopoverClosed() async
+    func restoreLockedPopoverReveal()
+    func waitForLockedPopoverRestoration() async
     func teleportEntryAcrossSeparator(
         _ entry: StatusEntry,
         toVisibleRightBar: Bool,
@@ -31,9 +60,14 @@ protocol StatusEntryInteracting {
         screenWidth: CGFloat
     ) async -> MenuBarMoveOutcome
     func teleportEntry(_ source: StatusEntry, relativeTo target: StatusEntry, placeRight: Bool) async -> Bool
-    func restoreTemporaryReveal()
-    func waitForTemporaryRevealRestoration() async
     func quitOwningApp(for entry: StatusEntry) -> Bool
+}
+
+/// Captures real macOS status bar item pixel images on demand (Option B, requires Screen Recording).
+protocol StatusItemImageCapturing: AnyObject {
+    func isScreenCaptureTrusted() -> Bool
+    func captureImages(for entries: [StatusEntry], scale: CGFloat) async -> [StatusEntryID: NSImage]
+    func captureImage(for entry: StatusEntry, scale: CGFloat) async -> NSImage?
 }
 
 /// Manages the native macOS `NSStatusItem` invisible wide-spacer separator that hides icons
@@ -41,7 +75,6 @@ protocol StatusEntryInteracting {
 protocol MenuBarSeparating: AnyObject {
     var onRequestContextMenu: (@MainActor () -> NSMenu?)? { get set }
     func start(onPositioned: @escaping @MainActor () -> Void)
-    func setHidingLeftItems(_ hiding: Bool)
     /// Current screen-coordinate frame of the separator window (right edge marks the visible/hidden boundary).
     func currentSeparatorFrame() -> CGRect?
     func stop()

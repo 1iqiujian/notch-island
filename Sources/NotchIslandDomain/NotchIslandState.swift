@@ -146,6 +146,57 @@ public struct NotchIslandState: Codable, Equatable, Sendable {
         hiddenIDs.removeAll()
     }
 
+    /// Returns currently running non-system entries that are hidden in the drawer, in stable slot order.
+    public func hiddenEntries(discovered: [StatusEntry]) -> [StatusEntry] {
+        var activeByID: [StatusEntryID: StatusEntry] = [:]
+        activeByID.reserveCapacity(discovered.count)
+        for entry in discovered where !entry.isSystemItem && hiddenIDs.contains(entry.id) {
+            activeByID[entry.id] = entry
+        }
+        var result: [StatusEntry] = []
+        var seen: Set<StatusEntryID> = []
+        for id in orderedIDs where activeByID[id] != nil {
+            if let entry = activeByID[id], seen.insert(id).inserted {
+                result.append(entry)
+            }
+        }
+        for entry in activeByID.values.sorted(by: {
+            let cmp = $0.appName.localizedStandardCompare($1.appName)
+            return cmp != .orderedSame ? (cmp == .orderedAscending) : ($0.id < $1.id)
+        }) where seen.insert(entry.id).inserted {
+            result.append(entry)
+        }
+        return result
+    }
+
+    /// If every selected ID is already muted, unmutes them all; otherwise mutes them all.
+    /// Returns `true` when the batch muted badges, or `false` when it restored them.
+    @discardableResult
+    public mutating func batchToggleBadgeMute(for ids: Set<StatusEntryID>) -> Bool {
+        guard !ids.isEmpty else { return false }
+        let shouldMute = !ids.allSatisfy { mutedBadgeIDs.contains($0) }
+        for id in ids {
+            setBadgeMuted(shouldMute, for: id)
+        }
+        return shouldMute
+    }
+
+    /// If every selected ID is already hidden, unhides them all; otherwise hides them all.
+    /// Returns `true` when the batch hid entries, or `false` when it restored them.
+    @discardableResult
+    public mutating func batchToggleHidden(for ids: Set<StatusEntryID>) -> Bool {
+        guard !ids.isEmpty else { return false }
+        let shouldHide = !ids.allSatisfy { hiddenIDs.contains($0) }
+        for id in ids {
+            if shouldHide {
+                hiddenIDs.insert(id)
+            } else {
+                hiddenIDs.remove(id)
+            }
+        }
+        return shouldHide
+    }
+
     public mutating func setShelfPathPinned(_ pinned: Bool, path: String) {
         let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
         if pinned {

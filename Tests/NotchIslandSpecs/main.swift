@@ -783,6 +783,94 @@ struct NotchIslandSpecsRunner {
               && (splitDual.bottomLoop?.count ?? 0) >= 20
               && splitTopMaxY < splitBotMinY)
 
+        // Tray multi-select batch management & individual unhide specs
+        var batchState = NotchIslandState()
+        _ = batchState.reconcile(discovered: [alpha, bravo, charlie, clock])
+        let mutedAll = batchState.batchToggleBadgeMute(for: [alpha.id, bravo.id])
+        check("Batch mute mutes all selected entries when any is unmuted",
+              mutedAll && batchState.isBadgeMuted(alpha.id) && batchState.isBadgeMuted(bravo.id) && !batchState.isBadgeMuted(charlie.id))
+        let unmutedAll = batchState.batchToggleBadgeMute(for: [alpha.id, bravo.id])
+        check("Batch mute restores all selected entries when every selected entry is already muted",
+              !unmutedAll && !batchState.isBadgeMuted(alpha.id) && !batchState.isBadgeMuted(bravo.id))
+        let hidBatch = batchState.batchToggleHidden(for: [alpha.id, charlie.id])
+        check("Batch hide hides selected entries and exposes them in stable order via hiddenEntries",
+              hidBatch
+              && batchState.reconcile(discovered: [alpha, bravo, charlie, clock]) == [bravo]
+              && batchState.hiddenEntries(discovered: [alpha, bravo, charlie, clock]) == [alpha, charlie])
+        let unhidSingle = batchState.batchToggleHidden(for: [alpha.id])
+        check("Batch unhide restores an individual hidden entry without disturbing other hidden entries",
+              !unhidSingle
+              && batchState.reconcile(discovered: [alpha, bravo, charlie, clock]) == [alpha, bravo]
+              && batchState.hiddenEntries(discovered: [alpha, bravo, charlie, clock]) == [charlie])
+
+        // Zero-teleport offscreen L/R routing + self-learning in-place menu strategy, popover anchoring & contrast specs
+        check("Visible native right-bar items always forward direct left and right clicks",
+              TrayClickPlanner.plan(isVisibleOnNativeRightBar: true, isMountedOnMenuBar: true, hasNativeMenu: true, isLearnedStaticMenuButton: true, rightClick: false)
+                  == .nativeDirectClick(rightClick: false)
+              && TrayClickPlanner.plan(isVisibleOnNativeRightBar: true, isMountedOnMenuBar: true, hasNativeMenu: true, isLearnedStaticMenuButton: true, rightClick: true)
+                  == .nativeDirectClick(rightClick: true))
+        check("Unlearned mounted hidden items always use zero-teleport offscreen direct clicks without hijacking action buttons",
+              TrayClickPlanner.plan(isVisibleOnNativeRightBar: false, isMountedOnMenuBar: true, hasNativeMenu: true, isLearnedStaticMenuButton: false, rightClick: false)
+                  == .offscreenDirectClick(rightClick: false)
+              && TrayClickPlanner.plan(isVisibleOnNativeRightBar: false, isMountedOnMenuBar: true, hasNativeMenu: true, isLearnedStaticMenuButton: false, rightClick: true)
+                  == .offscreenDirectClick(rightClick: true)
+              && TrayClickPlanner.plan(isVisibleOnNativeRightBar: false, isMountedOnMenuBar: true, hasNativeMenu: false, isLearnedStaticMenuButton: false, rightClick: false)
+                  == .offscreenDirectClick(rightClick: false)
+              && TrayClickPlanner.plan(isVisibleOnNativeRightBar: false, isMountedOnMenuBar: true, hasNativeMenu: false, isLearnedStaticMenuButton: false, rightClick: true)
+                  == .offscreenDirectClick(rightClick: true))
+        check("Learned static-menu buttons fast-path in-place per mouse button without affecting the opposite button",
+              TrayClickPlanner.plan(isVisibleOnNativeRightBar: false, isMountedOnMenuBar: true, hasNativeMenu: true, isLearnedStaticMenuButton: true, rightClick: false)
+                  == .learnedMirroredMenuInPlace(rightClick: false)
+              && TrayClickPlanner.plan(isVisibleOnNativeRightBar: false, isMountedOnMenuBar: true, hasNativeMenu: true, isLearnedStaticMenuButton: false, rightClick: true)
+                  == .offscreenDirectClick(rightClick: true)
+              && TrayClickPlanner.plan(isVisibleOnNativeRightBar: false, isMountedOnMenuBar: true, hasNativeMenu: true, isLearnedStaticMenuButton: true, rightClick: true)
+                  == .learnedMirroredMenuInPlace(rightClick: true))
+        check("Learned WindowServer-locked popovers fast-path to single-icon reveal while visible right-bar stays direct",
+              TrayClickPlanner.plan(isVisibleOnNativeRightBar: false, isMountedOnMenuBar: true, hasNativeMenu: false, isLearnedStaticMenuButton: false, isLearnedLockedPopover: true, rightClick: false)
+                  == .lockedPopoverTemporaryReveal(rightClick: false)
+              && TrayClickPlanner.plan(isVisibleOnNativeRightBar: false, isMountedOnMenuBar: true, hasNativeMenu: false, isLearnedStaticMenuButton: false, isLearnedLockedPopover: true, rightClick: true)
+                  == .lockedPopoverTemporaryReveal(rightClick: true)
+              && TrayClickPlanner.plan(isVisibleOnNativeRightBar: true, isMountedOnMenuBar: true, hasNativeMenu: false, isLearnedStaticMenuButton: false, isLearnedLockedPopover: true, rightClick: false)
+                  == .nativeDirectClick(rightClick: false))
+        check("Hard-unmounted off-bar items fall back without teleporting and avoid AXPress on right-click",
+              TrayClickPlanner.plan(isVisibleOnNativeRightBar: false, isMountedOnMenuBar: false, hasNativeMenu: true, isLearnedStaticMenuButton: false, rightClick: false)
+                  == .offBarFallback(allowAXPress: true)
+              && TrayClickPlanner.plan(isVisibleOnNativeRightBar: false, isMountedOnMenuBar: false, hasNativeMenu: true, isLearnedStaticMenuButton: false, rightClick: true)
+                  == .offBarFallback(allowAXPress: false))
+        let anchor = PopoverAnchorTarget(
+            anchorCenterX: 720,
+            preferredTopY: 186,
+            displayMinX: 0,
+            displayMinY: 0,
+            displayWidth: 1512,
+            displayHeight: 982
+        )
+        let centeredOrigin = anchor.targetOrigin(forPopoverWidth: 360, height: 420)
+        let clampedRight = PopoverAnchorTarget(
+            anchorCenterX: 1460,
+            preferredTopY: 700,
+            displayMinX: 0,
+            displayMinY: 0,
+            displayWidth: 1512,
+            displayHeight: 982
+        ).targetOrigin(forPopoverWidth: 360, height: 420)
+        check("Popover anchor centers beneath clicked icon and clamps safely within display bounds",
+              centeredOrigin.x == 540 && centeredOrigin.y == 186
+              && clampedRight.x == 1140 && clampedRight.y == 550)
+        check("Contrast policy lifts dark monochrome glyphs from light menu bars while keeping white and colorful icons untouched",
+              StatusIconContrastPolicy.shouldInvertForDarkBackdrop(meanLuminance: 0.12, meanChroma: 0.02)
+              && !StatusIconContrastPolicy.shouldInvertForDarkBackdrop(meanLuminance: 0.92, meanChroma: 0.02)
+              && !StatusIconContrastPolicy.shouldInvertForDarkBackdrop(meanLuminance: 0.30, meanChroma: 0.55))
+
+        let lazyParent = MirroredMenuNode(path: [4], title: "分钟", isSeparator: false, isEnabled: true, hasSubmenu: true)
+        let eagerChild = MirroredMenuNode(path: [4, 0], title: "15 分钟", isSeparator: false, isEnabled: true)
+        let eagerParent = MirroredMenuNode(path: [4], title: "分钟", isSeparator: false, isEnabled: true, children: [eagerChild])
+        let leafItem = MirroredMenuNode(path: [3], title: "无限期", isSeparator: false, isEnabled: true)
+        check("Mirrored menu nodes support lazy submenu flags alongside eager child trees",
+              lazyParent.hasSubmenu && lazyParent.children.isEmpty
+              && eagerParent.hasSubmenu && eagerParent.children.count == 1
+              && !leafItem.hasSubmenu)
+
         print("NotchIslandSpecs: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

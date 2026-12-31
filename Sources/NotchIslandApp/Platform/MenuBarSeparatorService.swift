@@ -1,15 +1,13 @@
 import AppKit
 
-/// Invisible menu bar spacer that pushes items on its left off-screen.
-/// It narrows briefly to let hidden items open their native popovers.
+/// Invisible wide menu bar spacer that pushes hidden items on its left cleanly off-screen.
+/// Stays steady at full hiding width (never narrowed during clicks) so hidden icons never flash across the bar.
 final class MenuBarSeparatorService: NSObject, MenuBarSeparating {
     private static let autosaveName = "com.jensen.notchisland.separator"
     private static let preferredPositionKey = "NSStatusItem Preferred Position \(autosaveName)"
     private static let defaultInitialRightOffset: Double = 360.0
     private static let hidingLength: CGFloat = 10_000
-    private static let revealLength: CGFloat = 2
 
-    private var isHidingLeftItems = true
     var onRequestContextMenu: (@MainActor () -> NSMenu?)?
 
     private var statusItem: NSStatusItem?
@@ -37,15 +35,9 @@ final class MenuBarSeparatorService: NSObject, MenuBarSeparating {
         // Expand to hiding width only after macOS places the autosaved/seeded slot cleanly on the right bar.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self, weak item] in
             guard let self, let item, self.statusItem === item else { return }
-            self.updateLength()
+            item.length = Self.hidingLength
             onPositioned()
         }
-    }
-
-    func setHidingLeftItems(_ hiding: Bool) {
-        guard isHidingLeftItems != hiding else { return }
-        isHidingLeftItems = hiding
-        updateLength()
     }
 
     func currentSeparatorFrame() -> CGRect? {
@@ -80,10 +72,6 @@ final class MenuBarSeparatorService: NSObject, MenuBarSeparating {
 
     isolated deinit {
         stop()
-    }
-
-    private func updateLength() {
-        statusItem?.length = isHidingLeftItems ? Self.hidingLength : Self.revealLength
     }
 
     @objc private func handleStatusButtonClick(_ sender: NSStatusBarButton) {

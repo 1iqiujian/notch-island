@@ -1344,6 +1344,9 @@ final class LiquidNotchCanvasView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == 0x4E49 {
+            return
+        }
         let local = convert(event.locationInWindow, from: nil)
         if let idx = bubbleSlotIndex(at: local) {
             pressedSlotIndex = idx
@@ -1363,6 +1366,9 @@ final class LiquidNotchCanvasView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == 0x4E49 {
+            return
+        }
         let local = convert(event.locationInWindow, from: nil)
         if let idx = bubbleSlotIndex(at: local), idx < activeSlots.count {
             let anchor = slotViews[idx]
